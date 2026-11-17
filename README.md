@@ -1,72 +1,113 @@
 # 🔒 Vault
 
-**Password-protect notes and notebooks in SiYuan, with real encryption.**
+**Password-protect notes, notebooks and single secrets in SiYuan, with real encryption.**
 
-When a note is locked, its text is encrypted on your device with AES-256 and replaced by an unreadable placeholder.
-It isn't hidden or obscured: search, sync, exports and backups only ever contain ciphertext.
+A locked note isn't hidden or obscured: its text is encrypted on your device (AES-256) and replaced by an unreadable placeholder.
+Search, sync, exports and backups only ever contain ciphertext.
 
 ---
 
 ## Quick start
 
 1. Open a note and click the **lock icon** in the top-right of the editor (or press <kbd>⌥⌘L</kbd>).
-2. Choose a password, type it again to confirm, and tick *"I understand a forgotten password cannot be recovered"*.
-3. Done. The note is encrypted and shows a lock screen. Enter the password to open it again.
+2. Choose a password (or your master password), confirm it, and save the **recovery key** Vault offers you.
+3. Done. The note shows a lock screen. Enter the password and choose **View read-only** or **Unlock to edit**.
 
-To protect a **whole notebook**, right-click it in the doc tree → **Vault → Protect notebook with password…**
+Protect a **whole notebook**: right-click it → **Vault → Protect notebook with password…**
+Store a **single secret** (PIN, password, recovery code) inside a normal note: type **`/secret`**.
 
 ---
 
 ## The three states
 
-Every note is always in exactly one of these states. You can tell which one at a glance:
+| State | What you see | Stored on disk |
+|---|---|---|
+| **Not protected** | Normal note, grey 🔒 button | Plain text |
+| **🔒 Locked** | Blurred note with a password card, 🔒 in the doc tree | Encrypted data only |
+| **🔓 Unlocked** | Yellow *"unlocked"* banner, 🔓 in the doc tree | Plain text, until you lock it |
 
-| State | What you see | What's stored on disk | Lock button does |
-|---|---|---|---|
-| **Not protected** | Normal note, grey 🔒 button | Plain text | *Protect…* (sets a password, then locks) |
-| **🔓 Unlocked** | Yellow *"This note is unlocked"* banner, 🔓 in the doc tree | Plain text, until you lock it | *Lock now*, without asking for the password again* |
-| **🔒 Locked** | Blurred note with a password card, 🔒 in the doc tree | Encrypted blob only | Moves the cursor to the password field |
+There's also a fourth, temporary view of a locked note:
 
-\* Vault keeps the key in memory while a note is unlocked, so locking takes one click. After a SiYuan restart
-that key is gone, and you need to enter the password once to lock the note again.
+| | | |
+|---|---|---|
+| **👁 Read-only view** | Blue *"Read-only view"* bar over the note | **Still encrypted.** The decrypted text exists only in memory |
+
+**Read-only view is the safest way to read.** Nothing is written to disk, so nothing ends up in file history or snapshots.
+Choose which button comes first on the lock screen in the settings.
 
 ```
- Not protected ──Protect (new password)──▶ 🔒 Locked ◀──Lock / auto-lock── 🔓 Unlocked
-                                              └──────────Unlock (password)─────────▶┘
+ Not protected ──Protect──▶ 🔒 Locked ──View──▶ 👁 Read-only (memory only)
+                               ▲  │
+                Lock/auto-lock │  │ Unlock to edit
+                               │  ▼
+                            🔓 Unlocked
 ```
-
-## Note password vs. notebook password
-
-- **Note password:** protects one note. Every protected note can have a different password.
-- **Notebook password:** protects every note in a notebook with one password. Opening any note of a locked
-  notebook shows the lock screen, and unlocking it decrypts the whole notebook. While a notebook is protected,
-  the lock button on any of its notes locks the whole notebook.
-
-A note that already has its own password keeps it inside a protected notebook.
 
 ---
 
-## Everything you can do
+## Ways to protect
+
+### Note password
+Protects one note. Every note can have its own password.
+
+### Master password
+One password for as many notes and secrets as you like. Set it up in **Settings → Master password**; after that,
+"Protect note" and `/secret` offer *Use my master password*. The master password is still asked for **every time** you view or unlock a note that uses it.
+Vault never remembers it.
+
+### Notebook password
+Protects every note in a notebook. A locked notebook **stays locked**:
+
+- Open any note in it, enter the notebook password, and view or edit **just that note**.
+- When you close the note, it's encrypted again automatically.
+- New notes you create in a locked notebook are encrypted automatically when you close them.
+- Locking the notebook never asks for the password (it uses public-key encryption).
+
+Use **Unlock whole notebook…** from the notebook's menu if you want every note decrypted at once.
+
+### Secrets inside a note
+Type **`/secret`** to add a single encrypted value to any note. The note stays normal; only the secret's label is visible.
+Click the secret to **reveal**, **copy** (the clipboard clears itself after 30 seconds), **edit** or **remove** it.
+
+---
+
+## Recovery keys
+
+When you set a password, Vault can create a **recovery key** (e.g. `7K3Q-M9XD-…`). It's shown **once**, and you can copy it or save it as a file.
+If you forget the password, click **Forgot password?** on the lock screen, enter the recovery key, and choose a new password.
+
+> Keep recovery keys outside SiYuan, for example in a password manager or printed on paper. Without the password *or* the recovery key, nobody can decrypt the note.
+
+---
+
+## Settings
+
+| Setting | What it does |
+|---|---|
+| When I enter a password on the lock screen | **View read-only** (default) or **Unlock to edit** as the main button |
+| Auto-lock after inactivity | Locks everything after *N* idle minutes (default 10, 0 = off) |
+| Lock when SiYuan is minimized or hidden | Locks everything when the window goes away |
+| Keep locked notebooks locked | Re-encrypts notes opened one at a time, and new notes, when you close them |
+| Hide titles of locked notes | Locked notes show as "🔒 Locked note"; the real title is encrypted with the content |
+| Encrypt attachments | Images and files used only by a locked note are encrypted too (shared ones are left alone) |
+| Offer a recovery key for new passwords | Pre-ticks "create a recovery key" in password dialogs |
+| Removing a note's password also removes it from its sub-notes | **Yes / No**. Example: removing the password from *Finance* also removes it from *Finance › Taxes* and *Finance › Taxes › 2025*. Sub-notes with a different password are always left protected |
+| Master password | Set up, change or remove your master password |
+| Notes with a password | Every note with its own (or the master) password, each with **Change password** and **Remove password** |
+
+---
+
+## Everywhere you can find Vault
 
 | Where | What |
 |---|---|
-| Lock button in the editor's top-right | Protect · Lock · Unlock, whichever fits the note's current state |
-| Banner on unlocked notes | **Lock now**, plus a live auto-lock countdown |
-| Right-click a note or notebook → **Vault** | Protect · Lock · Unlock · **Change password** · **Remove protection** |
-| Note title icon menu → **Vault** | Same as above |
-| 🔒 **Vault** icon in the top bar | Lock everything · see what's unlocked right now · unlock locked notebooks · settings |
-| <kbd>⌥⌘L</kbd> | Lock / unlock the current note |
-| <kbd>⇧⌥⌘L</kbd> | Lock everything now |
-
-### Auto-lock
-
-Vault locks again automatically:
-
-- after **10 minutes** without typing or clicking (configurable; 0 turns it off). In the last minute the banner shows a countdown.
-- when SiYuan's **lock screen** comes on.
-- optionally, when the SiYuan window is **minimized or hidden** (turn it on in settings).
-
-At startup, Vault warns you about anything that was left unlocked in an earlier session.
+| Lock button in the editor's top-right | Protect · Lock · go to the lock screen, depending on the state |
+| Lock screen | View read-only · Unlock to edit · Forgot password? |
+| Banner on unlocked notes | Lock now, plus a live auto-lock countdown |
+| Right-click a note or notebook → **Vault** | Protect · Lock · Unlock · Change password · Remove password |
+| 🔒 **Vault** in the top bar | Lock everything · what's unlocked right now · locked notebooks · settings |
+| <kbd>⌥⌘L</kbd> / <kbd>⇧⌥⌘L</kbd> | Lock or unlock the current note / lock everything |
+| `/secret` | Insert an encrypted secret |
 
 ---
 
@@ -74,43 +115,38 @@ At startup, Vault warns you about anything that was left unlocked in an earlier 
 
 | | |
 |---|---|
-| Cipher | AES-256-GCM (authenticated: tampering is detected) |
-| Key derivation | PBKDF2-SHA256, 600 000 iterations, random 16-byte salt per note or notebook |
-| Password storage | **None.** Only the salt and an encrypted check value are stored |
-| Keys in memory | Only while unlocked; cleared when you lock, on auto-lock and on reload |
-| Where the ciphertext lives | Inside the note itself, so it syncs, moves and exports with the note and survives reinstalling the plugin |
+| Content encryption | AES-256-GCM with a random key per locked note (authenticated, so tampering is detected) |
+| Note password | PBKDF2-SHA256, 600 000 iterations, random salt; it protects the note's content key |
+| Notebook password | The notebook's RSA-3072 private key is sealed with the password; each note's content key is wrapped with the public key |
+| Recovery key | 160-bit random code; it unseals a copy of the password |
+| Password storage | **None.** Only salts, encrypted check values and wrapped keys are stored |
+| Keys in memory | **Never cached.** Every view, unlock or reveal asks for the password, including *Unlock to edit* from the read-only view. While a note is unlocked for editing, Vault keeps only a fresh content key that can re-encrypt that note but can't decrypt anything that's locked |
+| Where the encrypted data lives | Inside the note itself, so it syncs, moves and exports with the note and survives reinstalling the plugin |
 
-**Safe by design:** when locking, Vault writes the encrypted copy, reads it back and checks it, and only *then*
-deletes the plain text. A crash can at worst leave a duplicate, never a lost note.
+Changing a password **never decrypts your notes to disk**: Vault only re-wraps each note's content key.
+When locking, Vault writes the encrypted copy, reads it back and checks it, and only then deletes the plain text.
 
 ### What Vault does **not** protect
 
-- **Unlocked notes.** Unlocking writes the plain text back so you can edit it. Lock when you're done
-  (auto-lock helps with this).
-- **SiYuan's file history and snapshots** may keep plain-text copies from times a note was unlocked.
-  For really sensitive notes, lower or turn off *Settings → Editor → File history* and
-  *Settings → About → Data snapshots*, and clean up old entries after you first protect a note.
-- **Titles**, **attachments** (images and files in `assets/`), and **sub-documents** (each document is locked on its own).
+- **Notes while they're unlocked for editing**: they're plain text on disk until locked again. Use read-only view for reading.
+- **SiYuan's file history and snapshots** can keep copies from times a note was unlocked for editing.
+  For sensitive notes, lower or turn off *Settings → Editor → File history*, and clean up old entries after you first protect a note.
+- **Sub-documents** are separate notes: protect them too (or protect the whole notebook).
+- **Titles and attachments**, unless you turn on the matching settings.
 - **Block references** into a protected note may break, because block IDs can change after a lock/unlock cycle.
-- New notes created **inside a locked notebook** stay plain until you unlock and lock the notebook again.
-
-> ⚠️ **There is no password recovery.** If you forget the password, nobody can decrypt the content, including you.
 
 ---
 
 ## FAQ
 
 **I see a code block named `siyuan-vault` full of gibberish.**
-That's the encrypted note. Don't edit it, or the note can't be decrypted. Normally the lock screen hides it.
+That's the encrypted note. Don't edit it; normally the lock screen covers it.
 
-**Can I read a locked note on my phone?**
-Yes, if Vault is installed there too. The encrypted data syncs with the note.
+**Can I read a locked note on another device?** Yes, if Vault is installed there too. The encrypted data syncs with the note.
 
-**I reinstalled the plugin. Are my notes lost?**
-No. Everything needed to decrypt (except your password) is stored inside each note.
+**I reinstalled the plugin. Are my notes lost?** No. Everything needed to decrypt (except your password or recovery key) is stored inside each note.
 
-**How do I change a password?**
-Right-click the note or notebook → **Vault → Change password…**
+**Does Vault support Touch ID?** Not yet. See the note in the changelog.
 
 ---
 
@@ -123,4 +159,13 @@ npm run build                        # → dist/
 npm run build -- /path/to/workspace  # also installs into <workspace>/data/plugins/siyuan-vault
 ```
 
-Then enable **Vault** under *Settings → Marketplace → Downloaded* and reload SiYuan (requires SiYuan ≥ 3.0).
+Enable **Vault** under *Settings → Marketplace → Downloaded* and reload SiYuan (requires SiYuan ≥ 3.0).
+
+## Changelog
+
+**3.0**: read-only view · `/secret` blocks · master password · recovery keys · notebooks that stay locked, with automatic
+re-encryption of closed and new notes · optional title and attachment encryption · per-note password list in settings ·
+optional removal from sub-notes · password changes without decrypting.
+Touch ID was left out: plugins can't reach macOS Touch ID or the Keychain from inside SiYuan without unsupported workarounds.
+
+**2.x**: per-note and per-notebook encryption, lock screen, banner, tree badges, auto-lock.

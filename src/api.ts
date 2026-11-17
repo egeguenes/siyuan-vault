@@ -54,3 +54,57 @@ export async function listDocIds(box: string): Promise<string[]> {
     const rows = await sql(`SELECT id FROM blocks WHERE box = '${box}' AND type = 'd' LIMIT 1000000`);
     return rows.map((r) => r.id).filter(isId);
 }
+
+export const updateMarkdown = (id: string, data: string) =>
+    call("/api/block/updateBlock", {id, dataType: "markdown", data});
+
+export const renameDoc = (id: string, title: string) => call("/api/filetree/renameDocByID", {id, title});
+
+/** Ids of all documents below `docId` (sub-notes at any depth). */
+export async function subDocIds(docId: string): Promise<string[]> {
+    if (!isId(docId)) return [];
+    const rows = await sql(`SELECT id FROM blocks WHERE type = 'd' AND path LIKE '%/${docId}/%' LIMIT 100000`);
+    return rows.map((r) => r.id).filter(isId);
+}
+
+/** Document ids that reference an asset path like "assets/foo-2024….png". */
+export async function assetOwners(assetPath: string): Promise<string[]> {
+    const p = assetPath.replace(/'/g, "''");
+    const rows = await sql(`SELECT DISTINCT root_id FROM assets WHERE path = '${p}' LIMIT 1000`);
+    return rows.map((r) => r.root_id);
+}
+
+/** Read a workspace file (path like "/data/assets/x.png"). Null if it doesn't exist. */
+export async function getFile(path: string): Promise<Uint8Array<ArrayBuffer> | null> {
+    const res = await fetch("/api/file/getFile", {method: "POST", body: JSON.stringify({path})});
+    if (res.status !== 200) return null;
+    const type = res.headers.get("content-type") || "";
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (type.includes("application/json")) {
+        // Errors come back as JSON; a real JSON file would too, so check for the error envelope.
+        try {
+            const j = JSON.parse(new TextDecoder().decode(buf));
+            if (j && typeof j.code === "number" && j.code !== 0 && "msg" in j) return null;
+        } catch { /* real file */ }
+    }
+    return buf;
+}
+
+export async function putFile(path: string, data: Uint8Array<ArrayBuffer>): Promise<void> {
+    const form = new FormData();
+    form.append("path", path);
+    form.append("isDir", "false");
+    form.append("modTime", String(Date.now()));
+    form.append("file", new Blob([data]), path.split("/").pop() || "file");
+    const res = await fetch("/api/file/putFile", {method: "POST", body: form});
+    const j = await res.json().catch(() => null);
+    if (!j || j.code !== 0) throw new Error(`putFile ${path} failed: ${j?.msg ?? res.status}`);
+}
+
+export const removeFile = (path: string) => call("/api/file/removeFile", {path});
+
+/** Insert markdown after a block; returns the new block id (if reported). */
+export async function insertAfter(previousID: string, data: string): Promise<string | null> {
+    const res = await call<any[]>("/api/block/insertBlock", {previousID, dataType: "markdown", data});
+    return res?.[0]?.doOperations?.[0]?.id ?? null;
+}

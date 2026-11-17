@@ -1,8 +1,9 @@
 /**
  * Everything Vault draws inside an editor (protyle):
  *  - lock screen over a locked note (blurred content + unlock card)
+ *  - read-only viewer (decrypted in memory, never written to disk)
  *  - busy screen with progress while encrypting/decrypting
- *  - "Unlocked" banner on top of an unlocked protected note
+ *  - banner on top of unlocked protected notes
  *  - state button in the breadcrumb bar
  */
 import {IProtyle} from "siyuan";
@@ -10,24 +11,18 @@ import {bindPasswordFields, esc, passwordFieldHTML} from "./dialogs";
 import {Scope} from "./vault";
 
 export type DocState = "plain" | "unlocked" | "locked";
+export type UnlockMode = "view" | "edit";
 
 const icon = (name: string, cls = "") => `<svg class="${cls}"><use xlink:href="#${name}"></use></svg>`;
 
-// ---------------------------------------------------------------- mask
-
-export type MaskView =
-    | {kind: "locked", scope: Scope, title: string, notebookName?: string, onUnlock: (pw: string) => Promise<string | null>}
-    | {kind: "busy", text: string};
-
-function maskEl(p: IProtyle): HTMLElement {
+function overlay(p: IProtyle): HTMLElement {
     const el = p.element;
     el.classList.add("vault--masked");
     let ov = el.querySelector(":scope > .vault-mask") as HTMLElement | null;
     if (!ov) {
         ov = document.createElement("div");
         ov.className = "vault-mask";
-        // Keep keystrokes inside the mask away from the editor's hotkeys.
-        ov.addEventListener("keydown", (e) => e.stopPropagation());
+        ov.addEventListener("keydown", (e) => e.stopPropagation()); // keep editor hotkeys out
         el.appendChild(ov);
     }
     ov.style.top = `${p.contentElement?.offsetTop ?? 0}px`;
@@ -36,92 +31,203 @@ function maskEl(p: IProtyle): HTMLElement {
     return ov;
 }
 
-export function showMask(p: IProtyle, view: MaskView) {
-    const ov = maskEl(p);
-    const sig = view.kind === "busy" ? "busy" : `locked|${view.scope}|${view.title}|${view.notebookName ?? ""}`;
+const shake = (el: HTMLElement) => {
+    el.classList.remove("vault-shake");
+    void el.offsetWidth;
+    el.classList.add("vault-shake");
+};
+
+// ---------------------------------------------------------------- lock card
+
+export interface LockCardOptions {
+    scope: Scope;
+    title: string;
+    notebookName?: string;
+    defaultMode: UnlockMode;
+    /** For notebook notes: "Unlock" opens only this note. */
+    singleNoteInNotebook: boolean;
+    hasRecovery: boolean;
+    /** The password is always required; there is no "already entered" shortcut. */
+    onSubmit: (mode: UnlockMode, password: string) => Promise<string | null>;
+    onRecover: () => void;
+}
+
+export function showLockCard(p: IProtyle, o: LockCardOptions) {
+    const ov = overlay(p);
+    const sig = `lock|${o.scope}|${o.title}|${o.notebookName}|${o.defaultMode}|${o.hasRecovery}`;
     if (ov.dataset.sig === sig) return;
     ov.dataset.sig = sig;
+    revokeView(ov);
 
-    if (view.kind === "busy") {
-        ov.innerHTML = `<div class="vault-card vault-card--busy">
-    <div class="vault-card__badge"><span class="vault-spinner vault-spinner--lg"></span></div>
-    <div class="vault-card__title" data-k="text">${esc(view.text)}</div>
-    <div class="vault-progress"><i data-k="bar"></i></div>
-</div>`;
-        return;
-    }
-
-    const scopeLabel = view.scope === "notebook"
-        ? `${icon("iconFiles")} Notebook password · ${esc(view.notebookName || "notebook")}`
+    const scopeLabel = o.scope === "notebook"
+        ? `${icon("iconFiles")} Notebook · ${esc(o.notebookName || "notebook")}`
         : `${icon("iconFile")} Note password`;
+    const sub = o.scope === "notebook"
+            ? "This note is in a locked notebook. Enter the notebook password."
+            : "This note is encrypted. Enter its password.";
+    const editLabel = o.singleNoteInNotebook ? "Unlock this note" : "Unlock to edit";
+    const [primary, secondary]: UnlockMode[] = o.defaultMode === "view" ? ["view", "edit"] : ["edit", "view"];
+    const label = (m: UnlockMode) => m === "view" ? "View read-only" : editLabel;
+    const ico = (m: UnlockMode) => m === "view" ? "iconEye" : "iconUnlock";
+
     ov.innerHTML = `<form class="vault-card" autocomplete="off">
     <div class="vault-card__badge">${icon("iconLock")}</div>
-    <div class="vault-card__title">${esc(view.title)}</div>
+    <div class="vault-card__title">${esc(o.title)}</div>
     <div class="vault-card__scope">${scopeLabel}</div>
-    <div class="vault-card__sub">${view.scope === "notebook"
-        ? "This notebook is encrypted. Unlocking decrypts all of its notes."
-        : "This note is encrypted. Enter its password to read and edit it."}</div>
+    <div class="vault-card__sub">${sub}</div>
     ${passwordFieldHTML("pw", "Password")}
-    <button class="b3-button vault-card__btn" type="submit">${icon("iconUnlock")}<span>Unlock</span></button>
+    <button class="b3-button vault-card__btn" type="submit" data-mode="${primary}">${icon(ico(primary))}<span>${label(primary)}</span></button>
+    <button class="b3-button b3-button--outline vault-card__btn" type="button" data-mode="${secondary}">${icon(ico(secondary))}<span>${label(secondary)}</span></button>
     <div class="vault-error"></div>
-    <div class="vault-card__foot">AES-256 encrypted · your password is never stored</div>
+    <div class="vault-card__foot">
+        ${o.hasRecovery ? `<a class="vault-link" data-k="rec">Forgot password?</a> · ` : ""}AES-256 · password never stored
+    </div>
 </form>`;
     const form = ov.querySelector("form")!;
     bindPasswordFields(form);
-    const input = form.querySelector("input")!;
-    const btn = form.querySelector("button[type=submit]") as HTMLButtonElement;
+    const input = form.querySelector("input") as HTMLInputElement;
     const err = form.querySelector(".vault-error") as HTMLElement;
-    form.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        if (!input.value || btn.disabled) {
+    const buttons = [...form.querySelectorAll<HTMLButtonElement>("button[data-mode]")];
+
+    const go = async (mode: UnlockMode) => {
+        if (!input.value) {
             input.focus();
             return;
         }
-        btn.disabled = true;
-        btn.innerHTML = `<span class="vault-spinner"></span><span>Decrypting…</span>`;
+        buttons.forEach((b) => b.disabled = true);
+        const btn = buttons.find((b) => b.dataset.mode === mode)!;
+        const html = btn.innerHTML;
+        btn.innerHTML = `<span class="vault-spinner"></span><span>${mode === "view" ? "Decrypting…" : "Unlocking…"}</span>`;
         err.textContent = "";
-        const fail = await view.onUnlock(input.value);
-        if (!form.isConnected) return; // replaced by the busy/unlocked view
-        btn.disabled = false;
-        btn.innerHTML = `${icon("iconUnlock")}<span>Unlock</span>`;
+        const pw = input.value;
+        input.value = ""; // don't leave the password sitting in the DOM
+        const fail = await o.onSubmit(mode, pw);
+        if (!form.isConnected) return;
+        buttons.forEach((b) => b.disabled = false);
+        btn.innerHTML = html;
         if (fail) {
             err.textContent = fail;
-            input.select();
-            form.classList.remove("vault-shake");
-            void form.offsetWidth;
-            form.classList.add("vault-shake");
+            input.focus();
+            shake(form);
         }
+    };
+    form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        go(primary);
     });
+    buttons[1].addEventListener("click", () => go(secondary));
+    form.querySelector('[data-k="rec"]')?.addEventListener("click", o.onRecover);
 }
 
-export function setMaskProgress(p: IProtyle, text: string, fraction: number) {
+// ---------------------------------------------------------------- busy
+
+export function showBusy(p: IProtyle, text = "Working…") {
+    const ov = overlay(p);
+    if (ov.dataset.sig === "busy") return;
+    ov.dataset.sig = "busy";
+    revokeView(ov);
+    ov.innerHTML = `<div class="vault-card vault-card--busy">
+    <div class="vault-card__badge"><span class="vault-spinner vault-spinner--lg"></span></div>
+    <div class="vault-card__title" data-k="text">${esc(text)}</div>
+    <div class="vault-progress"><i data-k="bar"></i></div>
+</div>`;
+}
+
+export function setBusyProgress(p: IProtyle, text: string, fraction: number) {
     const ov = p.element.querySelector(":scope > .vault-mask") as HTMLElement | null;
     if (!ov || ov.dataset.sig !== "busy") return;
     (ov.querySelector('[data-k="text"]') as HTMLElement).textContent = text;
     (ov.querySelector('[data-k="bar"]') as HTMLElement).style.width = `${Math.round(fraction * 100)}%`;
 }
 
-export function focusMask(p: IProtyle): boolean {
-    const input = p.element.querySelector(":scope > .vault-mask input") as HTMLInputElement | null;
-    if (!input) return false;
-    input.focus();
-    const card = input.closest(".vault-card") as HTMLElement;
-    card.classList.remove("vault-pulse");
-    void card.offsetWidth;
-    card.classList.add("vault-pulse");
-    return true;
+// ---------------------------------------------------------------- read-only view
+
+const viewUrls = new WeakMap<HTMLElement, Map<string, string>>();
+
+function revokeView(ov: HTMLElement) {
+    viewUrls.get(ov)?.forEach((u) => URL.revokeObjectURL(u));
+    viewUrls.delete(ov);
+}
+
+export function isViewing(p: IProtyle) {
+    return (p.element.querySelector(":scope > .vault-mask") as HTMLElement | null)?.dataset.sig === "view";
+}
+
+export function showView(p: IProtyle, o: {
+    title: string,
+    markdown: string,
+    assets: Map<string, string>,
+    onEdit: () => void,
+    onClose: () => void,
+    onSecret: (json: string, label: string) => void,
+}) {
+    const ov = overlay(p);
+    revokeView(ov);
+    ov.dataset.sig = "view";
+    viewUrls.set(ov, o.assets);
+    let html: string;
+    try {
+        html = p.lute ? p.lute.Md2BlockDOM(o.markdown) : `<pre>${esc(o.markdown)}</pre>`;
+    } catch {
+        html = `<pre>${esc(o.markdown)}</pre>`;
+    }
+    ov.innerHTML = `<div class="vault-view">
+    <div class="vault-view__bar">
+        ${icon("iconEye", "vault-view__icon")}
+        <div class="vault-view__text"><b>Read-only view</b><span>Decrypted in memory only; nothing is written to disk.</span></div>
+        <button class="b3-button b3-button--small b3-button--outline" data-k="edit">${icon("iconEdit")}<span>Unlock to edit</span></button>
+        <button class="b3-button b3-button--small" data-k="close">${icon("iconLock")}<span>Lock</span></button>
+    </div>
+    <div class="vault-view__title">${esc(o.title)}</div>
+    <div class="protyle-wysiwyg vault-view__body" contenteditable="false"></div>
+</div>`;
+    const body = ov.querySelector(".vault-view__body") as HTMLElement;
+    body.innerHTML = html;
+    body.querySelectorAll("[contenteditable]").forEach((e) => e.setAttribute("contenteditable", "false"));
+    body.querySelectorAll<HTMLImageElement>("img").forEach((img) => {
+        const src = img.getAttribute("data-src") || img.getAttribute("src") || "";
+        const url = o.assets.get(src);
+        if (url) {
+            img.src = url;
+            img.setAttribute("data-src", url);
+        }
+    });
+    body.addEventListener("click", (e) => {
+        const s = (e.target as HTMLElement).closest("[custom-vault-secret]");
+        if (s) o.onSecret(s.getAttribute("custom-vault-secret") || "", (s.textContent || "").replace(/^🔒\s*/, "").trim());
+    });
+    ov.querySelector('[data-k="edit"]')!.addEventListener("click", o.onEdit);
+    ov.querySelector('[data-k="close"]')!.addEventListener("click", o.onClose);
+}
+
+export function focusLockCard(p: IProtyle): boolean {
+    const ov = p.element.querySelector(":scope > .vault-mask") as HTMLElement | null;
+    if (!ov) return false;
+    const input = ov.querySelector("input") as HTMLInputElement | null;
+    const card = ov.querySelector(".vault-card") as HTMLElement | null;
+    input?.focus();
+    if (card) {
+        card.classList.remove("vault-pulse");
+        void card.offsetWidth;
+        card.classList.add("vault-pulse");
+    }
+    return !!card;
 }
 
 export function hideMask(p: IProtyle) {
+    const ov = p.element.querySelector(":scope > .vault-mask") as HTMLElement | null;
+    if (ov) revokeView(ov);
+    ov?.remove();
     p.element.classList.remove("vault--masked");
-    p.element.querySelector(":scope > .vault-mask")?.remove();
 }
 
-// ---------------------------------------------------------------- unlocked banner
+// ---------------------------------------------------------------- banner
 
-export function showBanner(p: IProtyle, opts: {scope: Scope, notebookName?: string, onLock: () => void}) {
+export type BannerKind = "note" | "notebook" | "single" | "pending";
+
+export function showBanner(p: IProtyle, o: {kind: BannerKind, notebookName?: string, onLock: () => void}) {
     let b = p.element.querySelector(":scope > .vault-banner") as HTMLElement | null;
-    const sig = `${opts.scope}|${opts.notebookName ?? ""}`;
+    const sig = `${o.kind}|${o.notebookName ?? ""}`;
     if (b && b.dataset.sig === sig) return;
     if (!b) {
         b = document.createElement("div");
@@ -129,22 +235,26 @@ export function showBanner(p: IProtyle, opts: {scope: Scope, notebookName?: stri
         p.element.insertBefore(b, p.contentElement ?? null);
     }
     b.dataset.sig = sig;
-    const what = opts.scope === "notebook"
-        ? `Notebook “${esc(opts.notebookName || "notebook")}” is unlocked`
-        : "This note is unlocked";
+    const nb = esc(o.notebookName || "notebook");
+    const text = {
+        note: ["This note is unlocked", "Stored as plain text until you lock it."],
+        notebook: [`Notebook “${nb}” is unlocked`, "All of its notes are stored as plain text until you lock it."],
+        single: ["Unlocked for editing", `“${nb}” stays locked. This note is encrypted again when you close it.`],
+        pending: ["New note in a locked notebook", "It is encrypted automatically when you close it."],
+    }[o.kind];
+    const btn = {note: "Lock now", notebook: "Lock notebook", single: "Lock now", pending: "Encrypt now"}[o.kind];
     b.innerHTML = `${icon("iconUnlock", "vault-banner__icon")}
-<div class="vault-banner__text"><b>${what}</b><span>Stored as plain text until you lock it.</span></div>
+<div class="vault-banner__text"><b>${text[0]}</b><span>${text[1]}</span></div>
 <span class="vault-banner__timer"></span>
-<button class="b3-button b3-button--small vault-banner__btn">${icon("iconLock")}<span>${opts.scope === "notebook" ? "Lock notebook" : "Lock now"}</span></button>`;
-    b.querySelector("button")!.addEventListener("click", opts.onLock);
+<button class="b3-button b3-button--small vault-banner__btn">${icon("iconLock")}<span>${btn}</span></button>`;
+    b.querySelector("button")!.addEventListener("click", o.onLock);
 }
 
 export function hideBanner(p: IProtyle) {
     p.element.querySelector(":scope > .vault-banner")?.remove();
 }
 
-/** Update the auto-lock hint on every visible banner. */
-export function updateBannerTimers(textFor: (p: HTMLElement) => string) {
+export function updateBannerTimers(textFor: (protyleEl: HTMLElement) => string) {
     document.querySelectorAll<HTMLElement>(".vault-banner").forEach((b) => {
         const t = b.querySelector(".vault-banner__timer") as HTMLElement;
         const txt = textFor(b.parentElement!);
@@ -181,6 +291,7 @@ export function ensureButton(p: IProtyle, state: DocState, onClick: () => void) 
 }
 
 export function removeAllEditorUI() {
+    document.querySelectorAll<HTMLElement>(".vault-mask").forEach((ov) => revokeView(ov));
     document.querySelectorAll(".vault-mask, .vault-banner, .vault-btn").forEach((e) => e.remove());
     document.querySelectorAll(".vault--masked").forEach((e) => e.classList.remove("vault--masked"));
 }
