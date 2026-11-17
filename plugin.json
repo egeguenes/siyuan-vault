@@ -1,0 +1,19 @@
+{
+  "name": "siyuan-vault",
+  "author": "egunes",
+  "url": "",
+  "version": "2.0.0",
+  "minAppVersion": "3.0.0",
+  "backends": ["all"],
+  "frontends": ["all"],
+  "displayName": {
+    "default": "Vault"
+  },
+  "description": {
+    "default": "Encrypt notes and notebooks with a password (AES-256-GCM)."
+  },
+  "readme": {
+    "default": "README.md"
+  },
+  "keywords": ["encrypt", "password", "lock", "vault"]
+}
