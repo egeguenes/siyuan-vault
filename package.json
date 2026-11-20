@@ -6,7 +6,9 @@
   "license": "MIT",
   "scripts": {
     "build": "node build.js",
-    "typecheck": "tsc"
+    "typecheck": "tsc",
+    "install-plugin": "node build.js",
+    "dev": "node build.js /Users/egunes/Documents/Siyuan"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",

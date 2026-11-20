@@ -7,18 +7,19 @@
  *   view:     decrypted in memory only, shown read-only over a locked note
  *
  * Security model: opening locked content ALWAYS requires the password. Password keys and
- * notebook private keys are derived for one operation and then dropped; they are never cached.
- * The only key material kept in memory is a per-note relock key (a fresh content key sealed
- * for that note's password), which can encrypt that one note again but cannot decrypt
- * anything that is currently locked.
+ * private keys are derived for one operation and then dropped; they are never cached.
+ * No key material is kept in memory at all: every protected note and notebook has a public
+ * key, so locking (manual, idle, lock screen, startup) never needs the password, and a note
+ * left unlocked by a crash/restart/plugin reload is locked again on the next start.
+ * A doc is only marked "locked" after it has been read back and holds nothing but ciphertext.
  */
 import {
-    confirm, getActiveEditor, getAllEditor, hideMessage, IMenu, IProtyle, Menu, openTab, Plugin, showMessage,
+    confirm, getActiveEditor, getAllEditor, hideMessage, IMenu, IProtyle, Menu, openTab, Plugin, Protyle, showMessage,
 } from "siyuan";
 import * as api from "./api";
 import {
     createKey, KdfParams, newDek, newNotebookKeyPair, open, openDek, openDekRaw, openPrivateKey, recoverPassword,
-    resealPrivateKey, seal, Sealed, sealDek, unlockKey, unwrapNotebookDek, VaultKey, wrapDekForNotebook,
+    resealPrivateKey, seal, Sealed, sealDek, unlockKey, unwrapNotebookDek, VaultKey, verifyKeyPair, wrapDekForNotebook,
 } from "./crypto";
 import {
     esc, promptCreateSecret, promptNewPassword, promptPassword, promptRecoveryKey, RECOVERY, showHowItWorks,
@@ -31,14 +32,18 @@ import {
 import {buildSettings} from "./settings";
 import {TreeBadges} from "./tree";
 import {
-    assetUrls, ATTR_KDF, Blob, clearDocAttrs, docStatus, DocStatus, Header, lockDoc, LockOptions, NotebookHeader, NoteHeader,
-    openPayload, readBlob, rewriteHeader, Scope, unlockDoc,
+    assetUrls, ATTR_KDF, ATTR_RELOCK, Blob, clearDocAttrs, docStatus, DocStatus, hasKeyPair, Header, inspectDoc, lockDoc,
+    LockOptions, NotebookHeader, NotePkHeader, NoteSealedHeader, openPayload, readBlob, readRelock, RelockInfo, rewriteHeader,
+    Scope, unlockDoc,
 } from "./vault";
 
 const CONFIG_FILE = "vault-config.json";
 const PROGRESS_ID = "vault-progress";
 const ATTR_SECRET = "custom-vault-secret";
 const ACTIVITY_EVENTS = ["keydown", "mousedown", "wheel", "touchstart"];
+const SLASH_FILTERS = ["secret", "vault", "password"];
+/** In-memory state set by mark() wins over the (lagging) SQL index for this long. */
+const MARK_TRUST_MS = 30_000;
 
 export interface NotebookRecord {
     kdf: KdfParams;
@@ -75,20 +80,29 @@ type RecoveryTarget = {kind: "note", docId: string} | {kind: "notebook", box: st
 
 const errMsg = (e: any) => String(e?.message ?? e);
 
+const isSubsequence = (needle: string, hay: string) => {
+    let i = 0;
+    for (const c of hay) if (c === needle[i]) i++;
+    return i === needle.length;
+};
+/** Does `t` (the text typed after "/") look like it selected our slash item? */
+const isSlashToken = (t: string) => {
+    const s = t.toLowerCase();
+    return SLASH_FILTERS.some((f) => f.includes(s) || isSubsequence(s, f));
+};
+
 export default class VaultPlugin extends Plugin {
     config: Config = {
         autoLockMinutes: 10, lockOnHide: false, defaultUnlock: "view", autoEncrypt: true,
         hideTitles: false, encryptAssets: false, recoveryKeys: true, cascadeRemove: false, notebooks: {},
     };
-    /**
-     * Notes unlocked for editing in this session → a ready-made header + fresh content key to
-     * encrypt them again without the password. Never persisted. Cannot open any locked note.
-     */
-    private relock = new Map<string, {header: NoteHeader, dek: CryptoKey}>();
     private busy = new Set<string>();
     /** protyle id → doc id currently shown in the read-only viewer. */
     private views = new Map<string, string>();
     private status = new Map<string, {scope: Scope | null, state: "locked" | "unlocked" | null}>();
+    private markedAt = new Map<string, number>();
+    /** Editors Vault switched to read-only (so we never re-enable one the user made read-only). */
+    private disabledByVault = new WeakSet<IProtyle>();
     private boxNames = new Map<string, string>();
     private tree = new TreeBadges(
         (doc, box) => {
@@ -123,10 +137,14 @@ export default class VaultPlugin extends Plugin {
         this.eventBus.on("sync-end", this.onSyncEnd);
 
         this.protyleSlash = [{
-            filter: ["secret", "vault", "password"],
+            filter: SLASH_FILTERS,
             html: `<div class="b3-list-item__first"><svg class="b3-list-item__graphic"><use xlink:href="#iconLock"></use></svg><span class="b3-list-item__text">Secret (encrypted value)</span></div>`,
             id: "vault-secret",
-            callback: (protyle: any, nodeElement: HTMLElement) => this.createSecret(nodeElement),
+            callback: (protyle: any, nodeElement: HTMLElement) => {
+                // Remove the typed "/secret" synchronously, before the dialog takes focus.
+                const empty = this.stripSlashCommand(protyle, nodeElement);
+                this.createSecret(nodeElement, empty);
+            },
         }];
 
         this.addCommand({
@@ -154,6 +172,8 @@ export default class VaultPlugin extends Plugin {
         await this.reindex();
         this.tree.start();
         this.refreshAll();
+        // Anything left unlocked by a crash, restart or plugin reload is locked again right away.
+        await this.lockAll("startup");
         this.warnLeftUnlocked();
         this.slowTimer = window.setInterval(async () => {
             await this.reindex();
@@ -188,6 +208,7 @@ export default class VaultPlugin extends Plugin {
 
     private async reindex() {
         try {
+            await api.flushTransaction(); // make the SQL index catch up with the latest writes
             const rows = await api.sql(`SELECT block_id, name, value FROM attributes
                 WHERE name IN ('custom-vault', 'custom-vault-state') LIMIT 1000000`);
             const m = new Map<string, {scope: Scope | null, state: "locked" | "unlocked" | null}>();
@@ -197,7 +218,15 @@ export default class VaultPlugin extends Plugin {
                 else e.state = r.value;
                 m.set(r.block_id, e);
             }
-            for (const [id, v] of this.status) if (this.busy.has(id)) m.set(id, v);
+            const now = Date.now();
+            for (const [id, v] of this.status) {
+                const t = this.markedAt.get(id);
+                if (this.busy.has(id) || (t && now - t < MARK_TRUST_MS)) {
+                    if (v.scope || v.state) m.set(id, v);
+                    else m.delete(id);
+                }
+            }
+            for (const [id, t] of this.markedAt) if (now - t >= MARK_TRUST_MS) this.markedAt.delete(id);
             this.status = m;
             for (const nb of await api.listNotebooks()) this.boxNames.set(nb.id, nb.name);
         } catch (e) {
@@ -209,6 +238,7 @@ export default class VaultPlugin extends Plugin {
     private mark(docId: string, st: Pick<DocStatus, "scope" | "state">) {
         if (st.scope || st.state) this.status.set(docId, {scope: st.scope, state: st.state});
         else this.status.delete(docId);
+        this.markedAt.set(docId, Date.now());
         this.tree.schedule();
     }
 
@@ -269,9 +299,9 @@ export default class VaultPlugin extends Plugin {
     }
 
     private hasOpenSecrets() {
-        if (this.views.size > 0 || this.relock.size > 0) return true;
+        if (this.views.size > 0) return true;
         if (Object.values(this.config.notebooks).some((r) => !r.locked)) return true;
-        for (const s of this.status.values()) if (s.scope === "notebook" && s.state === "unlocked") return true;
+        for (const s of this.status.values()) if (s.scope && s.state === "unlocked") return true;
         return false;
     }
 
@@ -316,6 +346,7 @@ export default class VaultPlugin extends Plugin {
         const box = p.notebookId!;
         if (!api.isId(docId) || !p.element) return;
         if (this.busy.has(docId) || this.busy.has("box:" + box)) {
+            this.freezeEditor(p);
             hideBanner(p);
             showBusy(p);
             return;
@@ -331,6 +362,7 @@ export default class VaultPlugin extends Plugin {
         }
         ensureButton(p, e.state, () => this.onButton(p));
         if (e.state === "locked") {
+            this.freezeEditor(p);
             hideBanner(p);
             if (this.views.get(p.id) === docId && isViewing(p)) return;
             this.views.delete(p.id);
@@ -349,6 +381,7 @@ export default class VaultPlugin extends Plugin {
         } else {
             this.views.delete(p.id);
             hideMask(p);
+            this.thawEditor(p);
             if (e.state === "unlocked") {
                 showBanner(p, {
                     kind: e.banner!,
@@ -374,10 +407,16 @@ export default class VaultPlugin extends Plugin {
         }
         this.busy.add(busyKey);
         const targets = () => target.box ? this.editors(undefined, target.box) : (target.docs ?? []).flatMap((d) => this.editors(d));
-        targets().forEach((p) => {
+        for (const p of targets()) {
+            // Send keystrokes still queued in the editor *before* we read the doc, then make the
+            // editor read-only so nothing typed during the job can land next to the ciphertext.
+            try {
+                await this.instance(p)?.flushPendingTransactions?.();
+            } catch { /* older SiYuan */ }
+            this.freezeEditor(p);
             hideBanner(p);
             showBusy(p);
-        });
+        }
         const progress = (text: string, done: number, total: number) => {
             targets().forEach((p) => setBusyProgress(p, text, total ? done / total : 0));
             if (total > 1) showMessage(`Vault: ${text}`, 0, "info", PROGRESS_ID);
@@ -395,9 +434,34 @@ export default class VaultPlugin extends Plugin {
             targets().forEach((p) => {
                 const ov = p.element.querySelector(":scope > .vault-mask") as HTMLElement | null;
                 if (ov) delete ov.dataset.sig;
+                // The undo stack holds the plain-text HTML of earlier edits: one Ctrl+Z after
+                // locking would write it back. Drop it.
+                try {
+                    this.instance(p)?.clearStack?.();
+                } catch { /* older SiYuan */ }
             });
             this.refreshAll();
         }
+    }
+
+    /** The Protyle instance (disable/enable/clearStack/…) behind an IProtyle, when SiYuan lists it. */
+    private instance(p: IProtyle): Protyle | undefined {
+        return getAllEditor().find((e) => e.protyle === p);
+    }
+
+    /** Make an editor read-only while it shows a locked note or a running job. */
+    private freezeEditor(p: IProtyle) {
+        if ((p as any).disabled) return; // already read-only (by Vault or by the user)
+        const ed = this.instance(p);
+        if (typeof ed?.disable !== "function") return;
+        ed.disable();
+        this.disabledByVault.add(p);
+    }
+
+    private thawEditor(p: IProtyle) {
+        if (!this.disabledByVault.has(p)) return;
+        this.disabledByVault.delete(p);
+        this.instance(p)?.enable?.();
     }
 
     // ================================================================= keys
@@ -448,9 +512,33 @@ export default class VaultPlugin extends Plugin {
         return null;
     }
 
-    private async noteHeader(vk: VaultKey): Promise<{header: NoteHeader, dek: CryptoKey}> {
+    /** A brand-new key pair for a note; the private key is sealed with the note's password key. */
+    private async newRelock(vk: VaultKey): Promise<RelockInfo> {
+        const kp = await newNotebookKeyPair(vk.key);
+        return {kdf: vk.kdf, pub: kp.pub, priv: kp.priv};
+    }
+
+    /** Lock header for a note from its public key: needs no password. */
+    private async noteHeaderFromRelock(r: RelockInfo): Promise<{header: NotePkHeader, dek: CryptoKey}> {
         const {dek, raw} = await newDek();
-        return {header: {scope: "note", kdf: vk.kdf, wk: await sealDek(vk.key, raw)}, dek};
+        return {header: {scope: "note", kdf: r.kdf, pub: r.pub, priv: r.priv, wk: await wrapDekForNotebook(r.pub, raw)}, dek};
+    }
+
+    /** Open a sealed private key and make sure the public key next to it really belongs to it. */
+    private async openVerifiedPrivateKey(pwKey: CryptoKey, pub: string, priv: Sealed): Promise<CryptoKey> {
+        const k = await openPrivateKey(pwKey, priv);
+        if (!await verifyKeyPair(pub, k)) {
+            throw new Error("the stored public key does not belong to this password's private key (possible tampering); nothing was changed");
+        }
+        return k;
+    }
+
+    /** Relock info written while a note is unlocked: its own key pair, or a fresh one for older formats. */
+    private noteRelock(vk: VaultKey) {
+        return async (blob: Blob): Promise<RelockInfo> =>
+            hasKeyPair(blob) && blob.kdf.salt === vk.kdf.salt
+                ? {kdf: blob.kdf, pub: blob.pub, priv: blob.priv} // verified by noteDek() before this runs
+                : this.newRelock(vk);
     }
 
     private async notebookHeader(rec: NotebookRecord): Promise<{header: NotebookHeader, dek: CryptoKey}> {
@@ -460,7 +548,11 @@ export default class VaultPlugin extends Plugin {
     }
 
     private noteDek(vk: VaultKey) {
-        return async (blob: Blob) => blob.v === 1 ? vk.key : openDek(vk.key, (blob as NoteHeader).wk);
+        return async (blob: Blob): Promise<CryptoKey> => {
+            if (blob.v === 1) return vk.key;
+            if (hasKeyPair(blob)) return unwrapNotebookDek(await this.openVerifiedPrivateKey(vk.key, blob.pub, blob.priv), blob.wk);
+            return openDek(vk.key, (blob as NoteSealedHeader).wk);
+        };
     }
 
     /** Content-key resolver for notebook notes. The private key is opened once per call site and never cached. */
@@ -468,7 +560,11 @@ export default class VaultPlugin extends Plugin {
         let priv: Promise<CryptoKey> | null = null;
         return async (blob: Blob) => {
             if (blob.v === 1) return vk.key;
-            priv ??= openPrivateKey(vk.key, this.config.notebooks[box]?.priv ?? (blob as NotebookHeader).priv);
+            if (!priv) {
+                const rec = this.config.notebooks[box];
+                const src = rec?.pub && rec.priv ? rec : blob as NotebookHeader;
+                priv = this.openVerifiedPrivateKey(vk.key, src.pub!, src.priv!);
+            }
             return unwrapNotebookDek(await priv, (blob as NotebookHeader).wk);
         };
     }
@@ -498,7 +594,7 @@ export default class VaultPlugin extends Plugin {
             const st = await docStatus(docId);
             const notebook = st.scope === "notebook" || (!st.scope && !!this.config.notebooks[box]);
             let getDek: (b: Blob) => Promise<CryptoKey>;
-            let relock: {header: NoteHeader, dek: CryptoKey} | null = null;
+            let relock: ((b: Blob) => Promise<RelockInfo>) | undefined;
             if (notebook) {
                 const rec = await this.notebookRecord(box);
                 if (!rec) return "No password is set for this notebook.";
@@ -507,12 +603,13 @@ export default class VaultPlugin extends Plugin {
                 getDek = this.notebookDek(box, vk);
                 await this.ensureKeyPair(box, vk);
             } else {
-                const kdf = st.kdf ?? (await readBlob(docId))?.blob.kdf;
+                // The note's own header is authoritative; the attribute is only a fallback.
+                const kdf = (await readBlob(docId))?.blob.kdf ?? st.kdf;
                 if (!kdf) return "No encrypted data found in this note.";
                 const vk = await unlockKey(password, kdf);
                 if (!vk) return "Wrong password.";
                 getDek = this.noteDek(vk);
-                if (mode === "edit") relock = await this.noteHeader(vk);
+                if (mode === "edit") relock = this.noteRelock(vk);
             }
 
             if (mode === "view") {
@@ -532,9 +629,8 @@ export default class VaultPlugin extends Plugin {
                 });
                 return null;
             }
-            const ok = await this.run(docId, {docs: [docId]}, () => unlockDoc(docId, getDek));
+            const ok = await this.run(docId, {docs: [docId]}, () => unlockDoc(docId, getDek, relock));
             if (!ok) return "Could not decrypt the note.";
-            if (relock) this.relock.set(docId, relock);
             this.views.delete(p.id);
             this.mark(docId, {scope: notebook ? "notebook" : "note", state: "unlocked"});
             return null;
@@ -623,7 +719,7 @@ export default class VaultPlugin extends Plugin {
         if (!r) return;
         const vk = await this.keyForNewProtection(r, `the note “${title}”`);
         if (!vk) return;
-        const {header, dek} = await this.noteHeader(vk);
+        const {header, dek} = await this.noteHeaderFromRelock(await this.newRelock(vk));
         if (await this.run(docId, {docs: [docId]}, () => lockDoc(docId, header, dek, this.lockOptions()))) {
             this.mark(docId, {scope: "note", state: "locked"});
             showMessage("Vault: note protected and locked.");
@@ -631,24 +727,51 @@ export default class VaultPlugin extends Plugin {
     }
 
     async lockNote(docId: string) {
-        let rl = this.relock.get(docId);
+        let rl = await readRelock(docId);
         if (!rl) {
+            // Unlocked by an older Vault version (no public key yet): needs the password once.
             const kdf = await this.noteKdf(docId);
             if (!kdf) {
                 showMessage("Vault: this note's password data is missing. Remove its password and protect it again.", 8000, "error");
                 return;
             }
             const vk = await this.askKey(kdf, "Lock note",
-                "This note was unlocked in an earlier session. Enter its password to lock it again.", "Lock",
+                "This note was unlocked by an older version of Vault. Enter its password once to lock it.", "Lock",
                 this.isMaster(kdf) ? {kind: "master"} : {kind: "note", docId});
             if (!vk) return;
-            rl = await this.noteHeader(vk);
+            rl = await this.newRelock(vk);
         }
-        const {header, dek} = rl;
-        if (await this.run(docId, {docs: [docId]}, () => lockDoc(docId, header, dek, this.lockOptions()))) {
-            this.relock.delete(docId);
+        const fallback = rl;
+        if (await this.lockInteractive(docId, "", async () => this.noteHeaderFromRelock((await readRelock(docId)) ?? fallback))) {
             this.mark(docId, {scope: "note", state: "locked"});
         }
+    }
+
+    /**
+     * Lock one doc from a user action. If it holds ciphertext *and* plain text (interrupted
+     * lock/unlock, sync merge), the password is needed to merge both before it can be locked;
+     * it is never marked locked while plain text is left in it.
+     */
+    private async lockInteractive(docId: string, box: string, makeHeader: () => Promise<{header: Header, dek: CryptoKey}>): Promise<boolean> {
+        const insp = await inspectDoc(docId).catch(() => null);
+        if (insp?.blob && insp.otherIds.length && !await this.mergeMixed(docId, box, insp.blob)) return false;
+        const {header, dek} = await makeHeader();
+        return this.run(docId, {docs: [docId]}, () => lockDoc(docId, header, dek, this.lockOptions()));
+    }
+
+    private async mergeMixed(docId: string, box: string, blob: Blob): Promise<boolean> {
+        const notebook = blob.scope === "notebook";
+        const kdf = notebook ? (await this.notebookRecord(box))?.kdf : blob.kdf;
+        if (!kdf) {
+            showMessage("Vault: this note contains encrypted and unencrypted parts, and its password data is missing.", 8000, "error");
+            return false;
+        }
+        const vk = await this.askKey(kdf, "Repair & lock",
+            "This note contains encrypted <b>and</b> unencrypted parts (an earlier lock or unlock was interrupted, or the note was changed by sync). Enter the password to merge them; the note is locked right after.",
+            "Merge & lock");
+        if (!vk) return false;
+        return this.run(docId, {docs: [docId]}, () => unlockDoc(docId,
+            notebook ? this.notebookDek(box, vk) : this.noteDek(vk), notebook ? undefined : this.noteRelock(vk)));
     }
 
     /** Change a note's password. `old` is given after a recovery. */
@@ -681,19 +804,28 @@ export default class VaultPlugin extends Plugin {
     private async rekeyNote(docId: string, old: VaultKey, nk: VaultKey) {
         const st = await docStatus(docId);
         if (st.state !== "locked") {
-            await api.setAttrs(docId, {[ATTR_KDF]: JSON.stringify(nk.kdf)});
             // Re-locking must use the new password, never the old one.
-            if (this.relock.has(docId)) this.relock.set(docId, await this.noteHeader(nk));
+            const rl = await readRelock(docId);
+            const next: RelockInfo = rl && rl.kdf.salt === old.kdf.salt
+                ? {kdf: nk.kdf, pub: rl.pub, priv: await resealPrivateKey(old.key, nk.key, rl.priv)}
+                : await this.newRelock(nk);
+            await api.setAttrs(docId, {[ATTR_KDF]: JSON.stringify(nk.kdf), [ATTR_RELOCK]: JSON.stringify(next)});
             return;
         }
         const found = await readBlob(docId);
         if (!found) throw new Error("no encrypted data found");
-        if (found.blob.v === 2 && found.blob.scope === "note") {
-            const raw = await openDekRaw(old.key, found.blob.wk);
-            await rewriteHeader(docId, {scope: "note", kdf: nk.kdf, wk: await sealDek(nk.key, raw)});
+        const b = found.blob;
+        if (b.v === 2 && b.scope === "note" && hasKeyPair(b)) {
+            await this.openVerifiedPrivateKey(old.key, b.pub, b.priv);
+            await rewriteHeader(docId, {scope: "note", kdf: nk.kdf, pub: b.pub, priv: await resealPrivateKey(old.key, nk.key, b.priv), wk: b.wk});
+        } else if (b.v === 2 && b.scope === "note") {
+            // Older format: move the content key under a new key pair (still no plain text written).
+            const raw = await openDekRaw(old.key, (b as NoteSealedHeader).wk);
+            const rl = await this.newRelock(nk);
+            await rewriteHeader(docId, {scope: "note", kdf: nk.kdf, pub: rl.pub, priv: rl.priv, wk: await wrapDekForNotebook(rl.pub, raw)});
         } else {
             await unlockDoc(docId, this.noteDek(old));
-            const {header, dek} = await this.noteHeader(nk);
+            const {header, dek} = await this.noteHeaderFromRelock(await this.newRelock(nk));
             await lockDoc(docId, header, dek, this.lockOptions());
         }
     }
@@ -737,7 +869,6 @@ export default class VaultPlugin extends Plugin {
         const st = await docStatus(docId);
         if (st.state === "locked") await unlockDoc(docId, this.noteDek(vk));
         await clearDocAttrs(docId);
-        this.relock.delete(docId);
         this.mark(docId, {scope: null, state: null});
     }
 
@@ -785,12 +916,17 @@ export default class VaultPlugin extends Plugin {
                 const id = ids[i];
                 try {
                     const st = await docStatus(id);
-                    if (st.state === "locked") continue;
+                    if (st.state === "locked") {
+                        // Trust the content, not the label: a doc marked locked must hold only ciphertext.
+                        const insp = await inspectDoc(id);
+                        if (insp.blob && !insp.otherIds.length) continue;
+                        console.warn("[vault] doc marked locked but holds plain text; encrypting it", id);
+                    }
                     if (st.scope === "note") {
-                        const rl = this.relock.get(id);
+                        const rl = await readRelock(id);
                         if (rl) {
-                            await lockDoc(id, rl.header, rl.dek, this.lockOptions());
-                            this.relock.delete(id);
+                            const {header, dek} = await this.noteHeaderFromRelock(rl);
+                            await lockDoc(id, header, dek, this.lockOptions());
                             this.mark(id, {scope: "note", state: "locked"});
                         } else skipped++;
                         continue;
@@ -814,13 +950,16 @@ export default class VaultPlugin extends Plugin {
     }
 
     /** Encrypt one note of a protected notebook (no password needed). */
-    async encryptDocInNotebook(docId: string, box: string) {
+    async encryptDocInNotebook(docId: string, box: string, interactive = true) {
         const rec = await this.notebookRecord(box);
-        if (!rec?.pub) return this.lockNotebook(box);
-        const {header, dek} = await this.notebookHeader(rec);
-        if (await this.run(docId, {docs: [docId]}, () => lockDoc(docId, header, dek, this.lockOptions()))) {
-            this.mark(docId, {scope: "notebook", state: "locked"});
-        }
+        if (!rec?.pub) return interactive ? this.lockNotebook(box) : undefined;
+        const ok = interactive
+            ? await this.lockInteractive(docId, box, () => this.notebookHeader(rec))
+            : await (async () => {
+                const {header, dek} = await this.notebookHeader(rec);
+                return this.run(docId, {docs: [docId]}, () => lockDoc(docId, header, dek, this.lockOptions()));
+            })();
+        if (ok) this.mark(docId, {scope: "notebook", state: "locked"});
     }
 
     /** Re-encrypt notes of locked notebooks that are not open (new notes, notes opened one at a time). */
@@ -1110,7 +1249,52 @@ export default class VaultPlugin extends Plugin {
 
     // ================================================================= secrets
 
-    private async createSecret(nodeElement: HTMLElement) {
+    /**
+     * Remove the typed slash command ("/secret", "/sec", "、secret"…) from the block and save the
+     * block right away, whether or not SiYuan already removed it from the screen. Without the
+     * save, "/secret" would come back on the next reload because only the DOM was changed.
+     * Returns true when the block is empty afterwards.
+     */
+    private stripSlashCommand(protyle: any, el: HTMLElement): boolean {
+        const editable = (el?.querySelector('[contenteditable="true"]') as HTMLElement | null) ?? el;
+        if (!editable) return false;
+        const oldHTML = el.outerHTML;
+        let changed = false;
+        const sel = window.getSelection();
+        const r = sel?.rangeCount ? sel.getRangeAt(0) : null;
+        // 1) Normal case: the caret sits right after the typed command.
+        if (r?.collapsed && r.startContainer.nodeType === Node.TEXT_NODE && editable.contains(r.startContainer)) {
+            const t = r.startContainer as Text;
+            const m = /[/、]([^\s/、]*)$/.exec(t.data.slice(0, r.startOffset));
+            if (m && isSlashToken(m[1])) {
+                t.deleteData(r.startOffset - m[0].length, m[0].length);
+                changed = true;
+            }
+        }
+        // 2) No usable caret: only touch the block if the command is all it contains.
+        if (!changed) {
+            const m = /^[\s\u200b]*[/、]([^\s/、]*)[\s\u200b]*$/.exec(editable.textContent || "");
+            if (m && isSlashToken(m[1])) {
+                editable.textContent = "";
+                changed = true;
+            }
+        }
+        const empty = !(editable.textContent || "").replace(/[\s\u200b]/g, "");
+        const id = el.getAttribute("data-node-id");
+        try {
+            if (typeof protyle?.updateTransactionElement === "function") {
+                protyle.updateTransactionElement(el, oldHTML);
+            } else if (api.isId(id)) {
+                const md = protyle?.protyle?.lute?.BlockDOM2Md?.(el.outerHTML);
+                if (typeof md === "string") api.updateMarkdown(id, md).catch(() => undefined);
+            }
+        } catch (e) {
+            console.warn("[vault] could not save the block after removing the slash command", e);
+        }
+        return empty;
+    }
+
+    private async createSecret(nodeElement: HTMLElement, blockEmpty: boolean) {
         const blockId = nodeElement?.getAttribute("data-node-id");
         if (!api.isId(blockId)) return;
         const r = await promptCreateSecret({masterAvailable: !!this.config.master, recoveryDefault: false});
@@ -1129,7 +1313,9 @@ export default class VaultPlugin extends Plugin {
             const newId = await api.insertAfter(blockId, `🔒 ${label}`);
             if (!api.isId(newId)) throw new Error("could not insert the secret block");
             await api.setAttrs(newId, {[ATTR_SECRET]: JSON.stringify(data)});
-            if (!(nodeElement.textContent || "").trim()) await api.deleteBlock(blockId).catch(() => undefined);
+            // The block only held "/secret": replace it instead of leaving an empty line behind.
+            const stillEmpty = !(nodeElement.textContent || "").replace(/[\s\u200b]/g, "");
+            if (blockEmpty && stillEmpty) await api.deleteBlock(blockId).catch(() => undefined);
             showMessage("Vault: secret encrypted. Click it to reveal or copy.");
         } catch (e) {
             showMessage(`Vault: ${errMsg(e)}`, 8000, "error");
@@ -1183,9 +1369,9 @@ export default class VaultPlugin extends Plugin {
 
     // ================================================================= lock all
 
-    /** Lock everything possible without asking for a password; close all views; forget all keys. */
-    async lockAll(reason: "manual" | "idle" | "hidden" | "lock-screen" | "unload") {
-        let n = 0;
+    /** Lock everything without asking for a password and close all read-only views. */
+    async lockAll(reason: "manual" | "idle" | "hidden" | "lock-screen" | "unload" | "startup") {
+        let n = 0, legacy = 0;
         for (const p of this.editors()) {
             if (this.views.has(p.id)) {
                 this.views.delete(p.id);
@@ -1193,15 +1379,21 @@ export default class VaultPlugin extends Plugin {
                 n++;
             }
         }
-        for (const [id, rl] of [...this.relock]) {
+        // Notes with their own password that are unlocked — from this session or an earlier one.
+        const notes = new Set<string>();
+        for (const [id, s] of this.status) if (s.scope === "note" && s.state === "unlocked") notes.add(id);
+        for (const r of (await this.unlockedSummary().catch(() => null))?.notes ?? []) notes.add(r.id);
+        for (const id of notes) {
             try {
                 const st = await docStatus(id);
-                if (st.scope !== "note" || st.state !== "unlocked") {
-                    this.relock.delete(id);
+                if (st.scope !== "note" || st.state !== "unlocked") continue;
+                const rl = await readRelock(id);
+                if (!rl) {
+                    legacy++;
                     continue;
                 }
-                if (await this.run(id, {docs: [id]}, () => lockDoc(id, rl.header, rl.dek, this.lockOptions()))) {
-                    this.relock.delete(id);
+                const {header, dek} = await this.noteHeaderFromRelock(rl);
+                if (await this.run(id, {docs: [id]}, () => lockDoc(id, header, dek, this.lockOptions()))) {
                     this.mark(id, {scope: "note", state: "locked"});
                     n++;
                 }
@@ -1220,8 +1412,8 @@ export default class VaultPlugin extends Plugin {
             if (!rec.locked || !rec.pub) continue;
             for (const p of this.editors(undefined, box)) {
                 const docId = p.block?.rootID;
-                if (docId && this.effective(docId, box).state === "unlocked") {
-                    await this.encryptDocInNotebook(docId, box);
+                if (docId && (await this.freshEffective(docId, box)).state === "unlocked") {
+                    await this.encryptDocInNotebook(docId, box, false);
                     n++;
                 }
             }
@@ -1229,13 +1421,13 @@ export default class VaultPlugin extends Plugin {
         await this.sweep();
         this.refreshAll();
         if (reason === "unload") return;
-        const why = {manual: "", idle: " after inactivity", hidden: " because SiYuan was hidden", "lock-screen": ""}[reason];
+        const why = {manual: "", idle: " after inactivity", hidden: " because SiYuan was hidden", "lock-screen": "",
+            startup: " that were left unlocked last time"}[reason];
         if (n) showMessage(`Vault: locked ${n} item(s)${why}.`);
-        else if (reason === "manual") {
-            const left = await this.unlockedSummary().catch(() => null);
-            showMessage(left?.notes.length
-                ? "Vault: some notes were unlocked in an earlier session; lock them from the Vault menu (password needed)."
-                : "Vault: everything is locked.");
+        if (legacy && reason === "manual") {
+            showMessage(`Vault: ${legacy} note(s) were unlocked by an older version of Vault and need their password once; lock them from the 🔒 Vault menu.`, 10000);
+        } else if (!n && reason === "manual") {
+            showMessage("Vault: everything is locked.");
         }
     }
 

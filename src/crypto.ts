@@ -7,6 +7,9 @@
  *    - notebook password: DEK wrapped with the notebook's RSA-OAEP public key,
  *                         whose private key is sealed with the password key.
  *                         → a notebook can be (re)locked without the password.
+ *    - note password (current format): same as a notebook, with a key pair per note,
+ *                         so a note unlocked for editing can be locked again at any
+ *                         time (idle, startup, lock screen) without the password.
  *  recovery key: high-entropy code that unseals a copy of the password.
  */
 
@@ -194,6 +197,22 @@ export async function wrapDekForNotebook(pub: string, raw: Uint8Array<ArrayBuffe
 
 export async function unwrapNotebookDek(privateKey: CryptoKey, wk: string): Promise<CryptoKey> {
     return importDek(new Uint8Array(await crypto.subtle.decrypt(RSA, privateKey, fromB64(wk))));
+}
+
+/**
+ * Check that a public key really belongs to a private key (round-trip a random value).
+ * Stops a swapped public key (in the plugin config or a note header) from silently
+ * redirecting future re-encryptions to someone else's key.
+ */
+export async function verifyKeyPair(pub: string, privateKey: CryptoKey): Promise<boolean> {
+    try {
+        const probe = rand(32);
+        const pk = await crypto.subtle.importKey("spki", fromB64(pub), RSA, false, ["encrypt"]);
+        const back = new Uint8Array(await crypto.subtle.decrypt(RSA, privateKey, await crypto.subtle.encrypt(RSA, pk, probe)));
+        return back.length === probe.length && back.every((b, i) => b === probe[i]);
+    } catch {
+        return false;
+    }
 }
 
 /** Raw content key bytes (only used to re-seal it under a new password). */

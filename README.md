@@ -120,7 +120,9 @@ If you forget the password, click **Forgot password?** on the lock screen, enter
 | Notebook password | The notebook's RSA-3072 private key is sealed with the password; each note's content key is wrapped with the public key |
 | Recovery key | 160-bit random code; it unseals a copy of the password |
 | Password storage | **None.** Only salts, encrypted check values and wrapped keys are stored |
-| Keys in memory | **Never cached.** Every view, unlock or reveal asks for the password, including *Unlock to edit* from the read-only view. While a note is unlocked for editing, Vault keeps only a fresh content key that can re-encrypt that note but can't decrypt anything that's locked |
+| Note password | Each note also has its own RSA-3072 key pair (private key sealed with the password), so an unlocked note can be locked again **without the password**: by hand, on idle, on lock screen, and automatically on the next start if SiYuan quit or crashed while it was unlocked |
+| Keys in memory | **None.** Every view, unlock or reveal asks for the password, including *Unlock to edit* from the read-only view |
+| Lock verification | A note is only marked locked after it has been read back and contains nothing but ciphertext. Edits that arrive while locking are folded into the ciphertext; the editor is read-only and its undo history is cleared once locked |
 | Where the encrypted data lives | Inside the note itself, so it syncs, moves and exports with the note and survives reinstalling the plugin |
 
 Changing a password **never decrypts your notes to disk**: Vault only re-wraps each note's content key.
