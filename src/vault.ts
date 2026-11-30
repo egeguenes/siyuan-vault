@@ -157,10 +157,10 @@ export async function openPayload(blob: Blob, dek: CryptoKey): Promise<Payload> 
 async function writeBlob(docId: string, blob: Blob, oldIds: string[]) {
     await api.appendMarkdown(docId, placeholderMarkdown(blob));
     await api.flushTransaction();
-    const written = await readBlob(docId);
-    // readBlob returns the first blob; old placeholders come first, so look for ours explicitly.
+    // One read pass is enough: readBlob() would re-fetch the same children and kramdowns.
+    // Look for our own ciphertext explicitly (old placeholders may still come first).
     const kram = await api.getKramdowns((await api.getChildBlocks(docId)).map((c) => c.id));
-    if (!written || !Object.values(kram).some((k) => k.includes(blob.ct.slice(0, 64)))) {
+    if (!Object.values(kram).some((k) => k.includes(blob.ct.slice(0, 64)))) {
         throw new Error("ciphertext was not written; the note was left untouched");
     }
     for (const id of oldIds) await api.deleteBlock(id);

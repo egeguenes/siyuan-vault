@@ -147,6 +147,7 @@ const viewUrls = new WeakMap<HTMLElement, Map<string, string>>();
 function revokeView(ov: HTMLElement) {
     viewUrls.get(ov)?.forEach((u) => URL.revokeObjectURL(u));
     viewUrls.delete(ov);
+    ov.onkeydown = null;
 }
 
 export function isViewing(p: IProtyle) {
@@ -171,7 +172,7 @@ export function showView(p: IProtyle, o: {
     } catch {
         html = `<pre>${esc(o.markdown)}</pre>`;
     }
-    ov.innerHTML = `<div class="vault-view">
+    ov.innerHTML = `<div class="vault-view" tabindex="-1">
     <div class="vault-view__bar">
         ${icon("iconEye", "vault-view__icon")}
         <div class="vault-view__text"><b>Read-only view</b><span>Decrypted in memory only; nothing is written to disk.</span></div>
@@ -198,6 +199,16 @@ export function showView(p: IProtyle, o: {
     });
     ov.querySelector('[data-k="edit"]')!.addEventListener("click", o.onEdit);
     ov.querySelector('[data-k="close"]')!.addEventListener("click", o.onClose);
+    // Escape is the natural "put it back under the lock" action. The view itself is
+    // focusable so the key lands here instead of in the blurred editor underneath.
+    ov.onkeydown = (e) => {
+        if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            o.onClose();
+        }
+    };
+    (ov.querySelector(".vault-view") as HTMLElement).focus({preventScroll: true});
 }
 
 export function focusLockCard(p: IProtyle): boolean {

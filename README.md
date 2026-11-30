@@ -121,7 +121,7 @@ If you forget the password, click **Forgot password?** on the lock screen, enter
 | Recovery key | 160-bit random code; it unseals a copy of the password |
 | Password storage | **None.** Only salts, encrypted check values and wrapped keys are stored |
 | Note password | Each note also has its own RSA-3072 key pair (private key sealed with the password), so an unlocked note can be locked again **without the password**: by hand, on idle, on lock screen, and automatically on the next start if SiYuan quit or crashed while it was unlocked |
-| Keys in memory | **None.** Every view, unlock or reveal asks for the password, including *Unlock to edit* from the read-only view |
+| Keys in memory | **No cached keys.** Every view, unlock or reveal asks for the password, including *Unlock to edit* from the read-only view. Key material exists only for the duration of one operation and is never written to disk or to Vault's config. In read-only view the decrypted text lives only in memory / the DOM until you close it |
 | Lock verification | A note is only marked locked after it has been read back and contains nothing but ciphertext. Edits that arrive while locking are folded into the ciphertext; the editor is read-only and its undo history is cleared once locked |
 | Where the encrypted data lives | Inside the note itself, so it syncs, moves and exports with the note and survives reinstalling the plugin |
 
@@ -130,6 +130,7 @@ When locking, Vault writes the encrypted copy, reads it back and checks it, and 
 
 ### What Vault does **not** protect
 
+- **Offline password guessing**: the salt, iteration count and verifier needed to *test* a guessed password are stored with the note. Anyone who gets a copy of your vault can guess passwords offline, with no rate limit (tens of guesses per second per CPU core with 600 000 PBKDF2 iterations, and more with a GPU). The stretching slows this down but cannot fix a weak password — use a long, unique one, and keep recovery keys outside SiYuan.
 - **Notes while they're unlocked for editing**: they're plain text on disk until locked again. Use read-only view for reading.
 - **SiYuan's file history and snapshots** can keep copies from times a note was unlocked for editing.
   For sensitive notes, lower or turn off *Settings → Editor → File history*, and clean up old entries after you first protect a note.

@@ -460,6 +460,10 @@
     flex-direction: column;
     overflow: auto;
 }
+/* Focused only so Escape reaches the read-only view; no visible ring needed. */
+.vault-view:focus {
+    outline: none;
+}
 .vault-view__bar {
     position: sticky;
     top: 0;

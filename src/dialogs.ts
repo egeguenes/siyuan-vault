@@ -48,7 +48,10 @@ export function passwordStrength(pw: string): {score: 0 | 1 | 2 | 3 | 4, label: 
     if (pw.length >= 12) s++;
     if (pw.length >= 16) s++;
     if ([/[a-z]/, /[A-Z]/, /\d/, /[^a-zA-Z\d]/].filter((r) => r.test(pw)).length >= 3) s++;
-    if (/^(.)\1+$/.test(pw) || /^(?:password|12345678|qwerty)/i.test(pw)) s = 0;
+    // Length and character classes alone rate "Password1!" as good. Test for the
+    // wordlist patterns that are actually tried first against a stolen vault copy.
+    const WEAK = /(password|passw0rd|123456|qwerty|letmein|iloveyou|abc123|admin|welcome|monkey|dragon|111111|000000)/i;
+    if (/(.)\1{2,}/.test(pw) || WEAK.test(pw)) s = 0;
     if (pw.length < MIN_PASSWORD_LENGTH) s = Math.min(s, 1);
     const score = Math.min(4, Math.max(1, s)) as 1 | 2 | 3 | 4;
     return {score, label: ["", "Weak", "Fair", "Good", "Strong"][score]};
@@ -301,10 +304,9 @@ export function showRecoveryKey(key: string, what: string): Promise<void> {
             destroyCallback: () => resolve(),
         });
         const $ = (k: string) => d.element.querySelector(`[data-k="${k}"]`) as HTMLButtonElement;
-        $("copy").addEventListener("click", async () => {
-            await navigator.clipboard.writeText(key);
-            showMessage("Recovery key copied.");
-        });
+        // Recovery keys are as sensitive as the password: use the same 30-second
+        // clipboard wipe as secret values instead of leaving a copy on the clipboard.
+        $("copy").addEventListener("click", () => copySecret(key));
         $("save").addEventListener("click", () => {
             const a = document.createElement("a");
             a.href = URL.createObjectURL(new Blob([
