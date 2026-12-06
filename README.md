@@ -106,7 +106,7 @@ If you forget the password, click **Forgot password?** on the lock screen, enter
 | Banner on unlocked notes | Lock now, plus a live auto-lock countdown |
 | Right-click a note or notebook → **Vault** | Protect · Lock · Unlock · Change password · Remove password |
 | 🔒 **Vault** in the top bar | Lock everything · what's unlocked right now · locked notebooks · settings |
-| <kbd>⌥⌘L</kbd> / <kbd>⇧⌥⌘L</kbd> | Lock or unlock the current note / lock everything |
+| <kbd>⌥⌘L</kbd> / <kbd>⇧⌥⌘L</kbd> (macOS) or <kbd>Ctrl+Alt+L</kbd> / <kbd>Ctrl+Shift+Alt+L</kbd> | Lock or unlock the current note / lock everything |
 | `/secret` | Insert an encrypted secret |
 
 ---
@@ -123,6 +123,9 @@ If you forget the password, click **Forgot password?** on the lock screen, enter
 | Note password | Each note also has its own RSA-3072 key pair (private key sealed with the password), so an unlocked note can be locked again **without the password**: by hand, on idle, on lock screen, and automatically on the next start if SiYuan quit or crashed while it was unlocked |
 | Keys in memory | **No cached keys.** Every view, unlock or reveal asks for the password, including *Unlock to edit* from the read-only view. Key material exists only for the duration of one operation and is never written to disk or to Vault's config. In read-only view the decrypted text lives only in memory / the DOM until you close it |
 | Lock verification | A note is only marked locked after it has been read back and contains nothing but ciphertext. Edits that arrive while locking are folded into the ciphertext; the editor is read-only and its undo history is cleared once locked |
+| Public-key integrity | Every note/notebook public key carries a SHA-256 fingerprint. Before a passwordless lock wraps a content key, the fingerprint is checked; when a password is available the public key is verified against the private key too |
+| Stored KDF data | Iteration counts and salt/verifier shapes are validated and clamped before use (50 000–5 000 000 for passwords), so a damaged or hostile note cannot freeze or weaken key derivation |
+| Password changes | A failed change is rolled back item by item so config and notes never disagree about the password; anything that cannot be rolled back is recorded and reported |
 | Where the encrypted data lives | Inside the note itself, so it syncs, moves and exports with the note and survives reinstalling the plugin |
 
 Changing a password **never decrypts your notes to disk**: Vault only re-wraps each note's content key.
@@ -135,8 +138,10 @@ When locking, Vault writes the encrypted copy, reads it back and checks it, and 
 - **SiYuan's file history and snapshots** can keep copies from times a note was unlocked for editing.
   For sensitive notes, lower or turn off *Settings → Editor → File history*, and clean up old entries after you first protect a note.
 - **Sub-documents** are separate notes: protect them too (or protect the whole notebook).
-- **Titles and attachments**, unless you turn on the matching settings.
+- **Titles and attachments**, unless you turn on the matching settings. If an original attachment cannot be deleted after encryption, Vault reports it: a plaintext copy is still on disk.
 - **Block references** into a protected note may break, because block IDs can change after a lock/unlock cycle.
+- **Deliberate tampering with both a public key and its fingerprint** in `vault-config.json` or a note's attributes. The fingerprint protects against accidental corruption and one-sided edits; it is not a signature. Keep your vault files trustworthy.
+- **Attachment sharing** is detected from SiYuan's SQL index. If that index is stale, an attachment shared with another note may be treated as exclusive.
 
 ---
 
@@ -157,14 +162,20 @@ That's the encrypted note. Don't edit it; normally the lock screen covers it.
 
 ```bash
 npm install
-npm run typecheck
+npm run check                        # typecheck + tests + build
+npm run test                         # crypto and document-format tests (no SiYuan needed)
 npm run build                        # → dist/
 npm run build -- /path/to/workspace  # also installs into <workspace>/data/plugins/siyuan-vault
+# or: SIYUAN_WORKSPACE=/path/to/workspace npm run dev
 ```
+
+Translations live in `i18n/<lang>.json`. Untranslated strings fall back to English.
 
 Enable **Vault** under *Settings → Marketplace → Downloaded* and reload SiYuan (requires SiYuan ≥ 3.0).
 
 ## Changelog
+
+**3.1**: public-key fingerprints and integrity checks · clamped KDF parameters · domain-separated encryption · transactional password changes with rollback · vulnerable-state fixes (existing ciphertext headers, attachment deletion failures, stale view URLs) · automated tests and CI · platform-aware hotkeys · i18n scaffolding.
 
 **3.0**: read-only view · `/secret` blocks · master password · recovery keys · notebooks that stay locked, with automatic
 re-encryption of closed and new notes · optional title and attachment encryption · per-note password list in settings ·

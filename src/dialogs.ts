@@ -69,7 +69,8 @@ export async function copySecret(text: string) {
         try {
             if (await navigator.clipboard.readText() === text) await navigator.clipboard.writeText("");
         } catch {
-            await navigator.clipboard.writeText("").catch(() => undefined);
+            // No read permission: leave the clipboard alone rather than wiping
+            // whatever the user copied after this secret.
         }
     }, CLIPBOARD_CLEAR_SECONDS * 1000);
     showMessage(`Copied. The clipboard is cleared in ${CLIPBOARD_CLEAR_SECONDS} seconds.`, 3000);

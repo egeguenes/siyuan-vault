@@ -17,14 +17,17 @@ import {
     confirm, getActiveEditor, getAllEditor, hideMessage, IMenu, IProtyle, Menu, openTab, Plugin, Protyle, showMessage,
 } from "siyuan";
 import * as api from "./api";
+import {sanitizeConfig} from "./config";
 import {
-    createKey, KdfParams, newDek, newNotebookKeyPair, open, openDek, openDekRaw, openPrivateKey, recoverPassword,
-    resealPrivateKey, seal, Sealed, sealDek, unlockKey, unwrapNotebookDek, VaultKey, verifyKeyPair, wrapDekForNotebook,
+    createKey, KdfParams, newDek, newNotebookKeyPair, open, openDek, openDekRaw, openPrivateKey, pubFingerprint, pubMatches,
+    recoverPassword, resealPrivateKey, seal, Sealed, unlockKey, unwrapNotebookDek, validKdf, validSealed, VaultKey,
+    verifyKeyPair, wrapDekForNotebook,
 } from "./crypto";
 import {
     esc, promptCreateSecret, promptNewPassword, promptPassword, promptRecoveryKey, RECOVERY, showHowItWorks,
     showRecoveryKey, showSecret,
 } from "./dialogs";
+import {initI18n} from "./i18n";
 import {
     BannerKind, DocState, ensureButton, focusLockCard, hideBanner, hideMask, isViewing, removeAllEditorUI, setBusyProgress,
     showBanner, showBusy, showLockCard, showView, UnlockMode, updateBannerTimers,
@@ -42,6 +45,9 @@ const PROGRESS_ID = "vault-progress";
 const ATTR_SECRET = "custom-vault-secret";
 const ACTIVITY_EVENTS = ["keydown", "mousedown", "wheel", "touchstart"];
 const SLASH_FILTERS = ["secret", "vault", "password"];
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+const LOCK_HOTKEY = IS_MAC ? "⌥⌘L" : "Ctrl+Alt+L";
+const LOCK_ALL_HOTKEY = IS_MAC ? "⇧⌥⌘L" : "Ctrl+Shift+Alt+L";
 /** In-memory state set by mark() wins over the (lagging) SQL index for this long. */
 const MARK_TRUST_MS = 30_000;
 
@@ -49,7 +55,20 @@ export interface NotebookRecord {
     kdf: KdfParams;
     pub?: string;
     priv?: Sealed;
+    /** Fingerprint of `pub`; checked before wrapping new content keys. */
+    pubHash?: string;
     locked: boolean;
+    /** Only set when a password change could not be rolled back cleanly. */
+    pendingRekey?: boolean;
+}
+
+/** Left behind if a master/notebook password change failed and rollback was incomplete. */
+export interface RekeyJournal {
+    kind: "master" | "notebook";
+    oldKdf: KdfParams;
+    newKdf: KdfParams;
+    box?: string;
+    ids: string[];
 }
 
 export interface Config {
@@ -62,6 +81,8 @@ export interface Config {
     recoveryKeys: boolean;
     cascadeRemove: boolean;
     master?: {kdf: KdfParams};
+    /** Diagnostic record of an unfinished password change (old password still guards config). */
+    pendingRekey?: RekeyJournal;
     notebooks: Record<string, NotebookRecord>;
 }
 
@@ -101,6 +122,8 @@ export default class VaultPlugin extends Plugin {
     private views = new Map<string, string>();
     private status = new Map<string, {scope: Scope | null, state: "locked" | "unlocked" | null}>();
     private markedAt = new Map<string, number>();
+    /** Guards against an older async refresh overwriting a newer one for the same editor. */
+    private refreshSeq = new Map<IProtyle, number>();
     /** Editors Vault switched to read-only (so we never re-enable one the user made read-only). */
     private disabledByVault = new WeakSet<IProtyle>();
     private boxNames = new Map<string, string>();
@@ -121,11 +144,10 @@ export default class VaultPlugin extends Plugin {
 
     // ================================================================= lifecycle
 
-    async onload() {
+    override async onload() {
+        initI18n(this.i18n);
         const saved = await this.loadData(CONFIG_FILE);
-        if (saved && typeof saved === "object") {
-            this.config = {...this.config, ...saved, notebooks: {...(saved.notebooks || {})}};
-        }
+        this.config = sanitizeConfig(saved, this.config);
 
         this.eventBus.on("loaded-protyle-static", this.onProtyle);
         this.eventBus.on("switch-protyle", this.onProtyle);
@@ -150,14 +172,14 @@ export default class VaultPlugin extends Plugin {
         this.addCommand({
             langKey: "vaultToggle",
             langText: "Vault: lock / unlock current note",
-            hotkey: "⌥⌘L",
+            hotkey: LOCK_HOTKEY,
             editorCallback: (p: IProtyle) => this.onButton(p),
             callback: () => this.toggleActive(),
         });
         this.addCommand({
             langKey: "vaultLockAll",
             langText: "Vault: lock everything now",
-            hotkey: "⇧⌥⌘L",
+            hotkey: LOCK_ALL_HOTKEY,
             callback: () => this.lockAll("manual"),
         });
 
@@ -167,22 +189,24 @@ export default class VaultPlugin extends Plugin {
         this.tick = window.setInterval(this.onTick, 1000);
     }
 
-    async onLayoutReady() {
+    override async onLayoutReady() {
         this.addTopBar({icon: "iconLock", title: "Vault", position: "right", callback: (e) => this.openTopBarMenu(e)});
         await this.reindex();
         this.tree.start();
         this.refreshAll();
+        // Warn before re-locking, otherwise the warning describes state that no longer exists.
+        await this.warnLeftUnlocked();
         // Anything left unlocked by a crash, restart or plugin reload is locked again right away.
         await this.lockAll("startup");
-        this.warnLeftUnlocked();
         this.slowTimer = window.setInterval(async () => {
             await this.reindex();
             this.sweep();
         }, 60_000);
     }
 
-    onunload() {
-        this.lockAll("unload");
+    override async onunload() {
+        // Finish any emergency re-locking before tearing down listeners/timers.
+        await this.lockAll("unload");
         this.eventBus.off("loaded-protyle-static", this.onProtyle);
         this.eventBus.off("switch-protyle", this.onProtyle);
         this.eventBus.off("destroy-protyle", this.onDestroyProtyle);
@@ -221,10 +245,13 @@ export default class VaultPlugin extends Plugin {
             const now = Date.now();
             for (const [id, v] of this.status) {
                 const t = this.markedAt.get(id);
-                if (this.busy.has(id) || (t && now - t < MARK_TRUST_MS)) {
-                    if (v.scope || v.state) m.set(id, v);
-                    else m.delete(id);
-                }
+                if (!this.busy.has(id) && (!t || now - t >= MARK_TRUST_MS)) continue;
+                const indexed = m.get(id);
+                // Drop the override as soon as the SQL index agrees with our write-through
+                // state; otherwise keep it until the (lagging) index catches up.
+                if (indexed && indexed.scope === v.scope && indexed.state === v.state) continue;
+                if (v.scope || v.state) m.set(id, v);
+                else m.delete(id);
             }
             for (const [id, t] of this.markedAt) if (now - t >= MARK_TRUST_MS) this.markedAt.delete(id);
             this.status = m;
@@ -272,14 +299,20 @@ export default class VaultPlugin extends Plugin {
     }
 
     isMaster(kdf?: KdfParams | null) {
-        return !!kdf && !!this.config.master && this.config.master.kdf.salt === kdf.salt;
+        if (!kdf) return false;
+        const salts = [this.config.master?.kdf.salt];
+        if (this.config.pendingRekey?.kind === "master") salts.push(this.config.pendingRekey.newKdf.salt);
+        return salts.some((s) => !!s && s === kdf.salt);
     }
 
     // ================================================================= events
 
     private onProtyle = (e: CustomEvent<{protyle: IProtyle}>) => this.refreshProtyle(e.detail.protyle);
     private onDestroyProtyle = (e: CustomEvent<{protyle: IProtyle}>) => {
-        this.views.delete(e.detail.protyle?.id);
+        const p = e.detail.protyle;
+        this.views.delete(p?.id);
+        if (p?.element) hideMask(p); // revoke decrypted attachment URLs before the editor goes away
+        this.refreshSeq.delete(p);
         setTimeout(() => this.sweep(), 800);
     };
     private onLockScreen = () => this.lockAll("lock-screen");
@@ -345,6 +378,9 @@ export default class VaultPlugin extends Plugin {
         const docId = p.block?.rootID;
         const box = p.notebookId!;
         if (!api.isId(docId) || !p.element) return;
+        const seq = (this.refreshSeq.get(p) ?? 0) + 1;
+        this.refreshSeq.set(p, seq);
+        const stale = () => this.refreshSeq.get(p) !== seq || !p.element.isConnected;
         if (this.busy.has(docId) || this.busy.has("box:" + box)) {
             this.freezeEditor(p);
             hideBanner(p);
@@ -355,6 +391,7 @@ export default class VaultPlugin extends Plugin {
         let st: DocStatus;
         try {
             st = await docStatus(docId);
+            if (stale()) return;
             this.mark(docId, st);
             e = this.effective(docId, box);
         } catch {
@@ -367,6 +404,7 @@ export default class VaultPlugin extends Plugin {
             if (this.views.get(p.id) === docId && isViewing(p)) return;
             this.views.delete(p.id);
             const kdf = e.scope === "notebook" ? (await this.notebookRecord(box))?.kdf : st.kdf;
+            if (stale()) return;
             showLockCard(p, {
                 scope: e.scope ?? "note",
                 title: p.title?.editElement?.textContent?.trim() || "Locked note",
@@ -376,7 +414,7 @@ export default class VaultPlugin extends Plugin {
                 hasRecovery: !!kdf?.rec,
                 onSubmit: (mode, pw) => this.openLocked(p, mode, pw),
                 onRecover: () => this.recover(e.scope === "notebook" ? {kind: "notebook", box}
-                    : this.isMaster(kdf) ? {kind: "master"} : {kind: "note", docId}),
+                    : this.config.master?.kdf.salt === kdf?.salt ? {kind: "master"} : {kind: "note", docId}),
             });
         } else {
             this.views.delete(p.id);
@@ -503,8 +541,9 @@ export default class VaultPlugin extends Plugin {
             if (!api.isId(r.block_id)) continue;
             const b = (await readBlob(r.block_id))?.blob;
             if (!b) continue;
-            const restored: NotebookRecord = b.v === 2 && b.scope === "notebook"
-                ? {kdf: b.kdf, pub: b.pub, priv: b.priv, locked: true} : {kdf: b.kdf, locked: true};
+            const restored: NotebookRecord = hasKeyPair(b)
+                ? {kdf: b.kdf, pub: b.pub, priv: b.priv, pubHash: b.pubHash, locked: true}
+                : {kdf: b.kdf, locked: true};
             this.config.notebooks[box] = restored;
             await this.saveConfig();
             return restored;
@@ -515,17 +554,28 @@ export default class VaultPlugin extends Plugin {
     /** A brand-new key pair for a note; the private key is sealed with the note's password key. */
     private async newRelock(vk: VaultKey): Promise<RelockInfo> {
         const kp = await newNotebookKeyPair(vk.key);
-        return {kdf: vk.kdf, pub: kp.pub, priv: kp.priv};
+        return {kdf: vk.kdf, pub: kp.pub, priv: kp.priv, pubHash: kp.pubHash};
+    }
+
+    /** Never wrap a content key to a public key whose fingerprint does not match its record. */
+    private async checkedPub(pub: string | undefined, fingerprint?: string): Promise<string> {
+        if (!pub || !await pubMatches(pub, fingerprint)) {
+            throw new Error("the stored public key is missing or does not match its fingerprint (possible tampering); nothing was changed");
+        }
+        return pub;
     }
 
     /** Lock header for a note from its public key: needs no password. */
     private async noteHeaderFromRelock(r: RelockInfo): Promise<{header: NotePkHeader, dek: CryptoKey}> {
+        const pub = await this.checkedPub(r.pub, r.pubHash);
+        const pubHash = r.pubHash ?? await pubFingerprint(pub); // upgrade legacy records
         const {dek, raw} = await newDek();
-        return {header: {scope: "note", kdf: r.kdf, pub: r.pub, priv: r.priv, wk: await wrapDekForNotebook(r.pub, raw)}, dek};
+        return {header: {scope: "note", kdf: r.kdf, pub, priv: r.priv, pubHash, wk: await wrapDekForNotebook(pub, raw)}, dek};
     }
 
     /** Open a sealed private key and make sure the public key next to it really belongs to it. */
-    private async openVerifiedPrivateKey(pwKey: CryptoKey, pub: string, priv: Sealed): Promise<CryptoKey> {
+    private async openVerifiedPrivateKey(pwKey: CryptoKey, pub: string, priv: Sealed, fingerprint?: string): Promise<CryptoKey> {
+        await this.checkedPub(pub, fingerprint);
         const k = await openPrivateKey(pwKey, priv);
         if (!await verifyKeyPair(pub, k)) {
             throw new Error("the stored public key does not belong to this password's private key (possible tampering); nothing was changed");
@@ -537,20 +587,23 @@ export default class VaultPlugin extends Plugin {
     private noteRelock(vk: VaultKey) {
         return async (blob: Blob): Promise<RelockInfo> =>
             hasKeyPair(blob) && blob.kdf.salt === vk.kdf.salt
-                ? {kdf: blob.kdf, pub: blob.pub, priv: blob.priv} // verified by noteDek() before this runs
+                ? {kdf: blob.kdf, pub: blob.pub, priv: blob.priv, pubHash: blob.pubHash} // verified by noteDek() before this runs
                 : this.newRelock(vk);
     }
 
     private async notebookHeader(rec: NotebookRecord): Promise<{header: NotebookHeader, dek: CryptoKey}> {
         if (!rec.pub || !rec.priv) throw new Error("notebook keys missing");
+        const pub = await this.checkedPub(rec.pub, rec.pubHash);
+        const pubHash = rec.pubHash ?? await pubFingerprint(pub);
         const {dek, raw} = await newDek();
-        return {header: {scope: "notebook", kdf: rec.kdf, pub: rec.pub, priv: rec.priv, wk: await wrapDekForNotebook(rec.pub, raw)}, dek};
+        return {header: {scope: "notebook", kdf: rec.kdf, pub, priv: rec.priv, pubHash,
+            wk: await wrapDekForNotebook(pub, raw)}, dek};
     }
 
     private noteDek(vk: VaultKey) {
         return async (blob: Blob): Promise<CryptoKey> => {
             if (blob.v === 1) return vk.key;
-            if (hasKeyPair(blob)) return unwrapNotebookDek(await this.openVerifiedPrivateKey(vk.key, blob.pub, blob.priv), blob.wk);
+            if (hasKeyPair(blob)) return unwrapNotebookDek(await this.openVerifiedPrivateKey(vk.key, blob.pub, blob.priv, blob.pubHash), blob.wk);
             return openDek(vk.key, (blob as NoteSealedHeader).wk);
         };
     }
@@ -563,7 +616,7 @@ export default class VaultPlugin extends Plugin {
             if (!priv) {
                 const rec = this.config.notebooks[box];
                 const src = rec?.pub && rec.priv ? rec : blob as NotebookHeader;
-                priv = this.openVerifiedPrivateKey(vk.key, src.pub!, src.priv!);
+                priv = this.openVerifiedPrivateKey(vk.key, src.pub!, src.priv!, src.pubHash);
             }
             return unwrapNotebookDek(await priv, (blob as NotebookHeader).wk);
         };
@@ -576,6 +629,7 @@ export default class VaultPlugin extends Plugin {
         const kp = await newNotebookKeyPair(vk.key);
         rec.pub = kp.pub;
         rec.priv = kp.priv;
+        rec.pubHash = kp.pubHash;
         await this.saveConfig();
     }
 
@@ -886,7 +940,7 @@ export default class VaultPlugin extends Plugin {
         const {vk, recoveryKey} = await createKey(r.password, r.recovery);
         if (recoveryKey) await showRecoveryKey(recoveryKey, `the notebook “${this.boxName(box)}”`);
         const kp = await newNotebookKeyPair(vk.key);
-        this.config.notebooks[box] = {kdf: vk.kdf, pub: kp.pub, priv: kp.priv, locked: false};
+        this.config.notebooks[box] = {kdf: vk.kdf, pub: kp.pub, priv: kp.priv, pubHash: kp.pubHash, locked: false};
         await this.saveConfig();
         await this.encryptNotebook(box);
     }
@@ -903,9 +957,9 @@ export default class VaultPlugin extends Plugin {
         await this.encryptNotebook(box);
     }
 
-    private async encryptNotebook(box: string, quiet = false) {
+    private async encryptNotebook(box: string, quiet = false): Promise<boolean> {
         const rec = this.config.notebooks[box];
-        if (!rec?.pub) return;
+        if (!rec?.pub) return false;
         const name = this.boxName(box);
         let failed = 0, skipped = 0;
         const ok = await this.run("box:" + box, {box}, async (progress) => {
@@ -942,11 +996,12 @@ export default class VaultPlugin extends Plugin {
         });
         rec.locked = ok && failed === 0;
         await this.saveConfig();
-        if (!ok || quiet) return;
+        if (!ok || quiet) return rec.locked;
         let msg = `Vault: “${name}” is locked.`;
         if (skipped) msg += ` ${skipped} note(s) with their own password stayed unlocked; lock them separately.`;
         if (failed) msg += ` ${failed} note(s) failed; see the developer console.`;
         showMessage(esc(msg), failed || skipped ? 10000 : 3000, failed ? "error" : "info");
+        return rec.locked;
     }
 
     /** Encrypt one note of a protected notebook (no password needed). */
@@ -1061,10 +1116,14 @@ export default class VaultPlugin extends Plugin {
             const kp = await newNotebookKeyPair(oldKey.key);
             rec.pub = kp.pub;
             rec.priv = kp.priv;
+            rec.pubHash = kp.pubHash;
         }
         const priv = await resealPrivateKey(oldKey.key, nk.key, rec.priv!);
-        const newRec: NotebookRecord = {kdf: nk.kdf, pub: rec.pub, priv, locked: rec.locked};
+        const newRec: NotebookRecord = {kdf: nk.kdf, pub: rec.pub, priv, pubHash: rec.pubHash, locked: rec.locked};
         let failed = 0;
+        // Anything we touch is a rollback candidate: a failure can happen *after*
+        // the blob was rewritten but before the attributes were saved.
+        const touched: string[] = [];
         const ok = await this.run("box:" + box, {box}, async (progress) => {
             const ids = await api.listDocIds(box);
             for (let i = 0; i < ids.length; i++) {
@@ -1074,8 +1133,10 @@ export default class VaultPlugin extends Plugin {
                     if (st.scope !== "notebook" || st.state !== "locked") continue;
                     const found = await readBlob(ids[i]);
                     if (!found) continue;
-                    if (found.blob.v === 2 && found.blob.scope === "notebook") {
-                        await rewriteHeader(ids[i], {scope: "notebook", kdf: nk.kdf, pub: found.blob.pub, priv, wk: found.blob.wk} as Header);
+                    touched.push(ids[i]);
+                    if (found.blob.v === 2 && found.blob.scope === "notebook" && hasKeyPair(found.blob)) {
+                        await rewriteHeader(ids[i], {scope: "notebook", kdf: nk.kdf, pub: found.blob.pub, priv,
+                            pubHash: found.blob.pubHash, wk: found.blob.wk});
                     } else {
                         await unlockDoc(ids[i], async () => oldKey.key);
                         const {header, dek} = await this.notebookHeader(newRec);
@@ -1088,14 +1149,42 @@ export default class VaultPlugin extends Plugin {
             }
         });
         if (!ok || failed) {
+            // Best-effort rollback: config keeps the old password, so every note must be
+            // brought back under it. What cannot be rolled back is recorded for support.
+            let unrolled = 0;
+            for (const id of touched) {
+                try {
+                    const found = await readBlob(id);
+                    if (!found || !hasKeyPair(found.blob) || found.blob.scope !== "notebook") continue;
+                    await rewriteHeader(id, {scope: "notebook", kdf: oldKey.kdf, pub: found.blob.pub,
+                        priv: await resealPrivateKey(nk.key, oldKey.key, found.blob.priv),
+                        pubHash: found.blob.pubHash, wk: found.blob.wk});
+                    unrolled++;
+                } catch (e) {
+                    console.error("[vault] rollback failed for", id, e);
+                }
+            }
             if (!hadPair) {
                 delete rec.pub;
                 delete rec.priv;
+                delete rec.pubHash;
             }
-            showMessage(`Vault: ${failed || "some"} note(s) could not be updated, so the password was not changed. Try again; already-updated notes accept the new password.`, 10000, "error");
+            const incomplete = unrolled !== touched.length;
+            if (incomplete) {
+                rec.pendingRekey = true;
+                this.config.pendingRekey = {kind: "notebook", box, oldKdf: oldKey.kdf, newKdf: nk.kdf, ids: touched};
+                await this.saveConfig();
+            }
+            showMessage(incomplete
+                ? `Vault: the notebook password change was incomplete and could not be fully rolled back. ${touched.length - unrolled} note(s) may still need the new password; see the developer console.`
+                : "Vault: the notebook password was not changed; all notes were restored to the old password.",
+            12000, "error");
             return;
         }
         this.config.notebooks[box] = newRec;
+        if (this.config.pendingRekey?.kind === "notebook" && this.config.pendingRekey.box === box) {
+            delete this.config.pendingRekey;
+        }
         await this.saveConfig();
         if (recoveryKey) await showRecoveryKey(recoveryKey, `the notebook “${name}”`);
         showMessage("Vault: notebook password changed.");
@@ -1145,11 +1234,14 @@ export default class VaultPlugin extends Plugin {
     async masterUsage(): Promise<{notes: string[], secrets: string[]}> {
         const m = this.config.master;
         if (!m) return {notes: [], secrets: []};
-        const salt = m.kdf.salt.replace(/'/g, "''");
+        // Include the unfinished new key from a failed password change, so those
+        // notes stay visible in settings instead of silently disappearing.
+        const salts = [m.kdf.salt, ...(this.config.pendingRekey?.kind === "master" ? [this.config.pendingRekey.newKdf.salt] : [])];
+        const clause = salts.map((s) => `value LIKE '%"salt":"${s.replace(/'/g, "''")}"%'`).join(" OR ");
         const notes = (await api.sql(`SELECT block_id FROM attributes WHERE name = 'custom-vault-kdf'
-            AND value LIKE '%"salt":"${salt}"%' LIMIT 100000`)).map((r) => r.block_id).filter(api.isId);
+            AND (${clause}) LIMIT 100000`)).map((r) => r.block_id).filter(api.isId);
         const secrets = (await api.sql(`SELECT block_id FROM attributes WHERE name = '${ATTR_SECRET}'
-            AND value LIKE '%"salt":"${salt}"%' LIMIT 100000`)).map((r) => r.block_id).filter(api.isId);
+            AND (${clause}) LIMIT 100000`)).map((r) => r.block_id).filter(api.isId);
         return {notes, secrets};
     }
 
@@ -1169,9 +1261,13 @@ export default class VaultPlugin extends Plugin {
         const oldKey = old;
         const usage = await this.masterUsage();
         let failed = 0;
+        // Record items before touching them: a failed write may already be half-applied.
+        const touchedNotes: string[] = [];
+        const touchedSecrets: string[] = [];
         const ok = await this.run("master", {docs: usage.notes}, async (progress) => {
             for (let i = 0; i < usage.notes.length; i++) {
                 progress(`Updating notes · ${i + 1} of ${usage.notes.length}`, i, usage.notes.length);
+                touchedNotes.push(usage.notes[i]);
                 try {
                     await this.rekeyNote(usage.notes[i], oldKey, nk);
                 } catch (e) {
@@ -1180,23 +1276,54 @@ export default class VaultPlugin extends Plugin {
                 }
             }
             for (const id of usage.secrets) {
+                touchedSecrets.push(id);
                 try {
                     const data: SecretData = JSON.parse((await api.getAttrs(id))[ATTR_SECRET]);
-                    const value = await open(oldKey.key, data);
-                    await api.setAttrs(id, {[ATTR_SECRET]: JSON.stringify({v: 1, kdf: nk.kdf, ...await seal(nk.key, value)})});
+                    const value = await open(oldKey.key, data, "secret");
+                    await api.setAttrs(id, {[ATTR_SECRET]: JSON.stringify({v: 1, kdf: nk.kdf, ...await seal(nk.key, value, "secret")})});
                 } catch (e) {
                     failed++;
                     console.error("[vault] master rekey failed for secret", id, e);
                 }
             }
         });
-        if (!ok) return;
+        if (!ok || failed) {
+            // Keep the old master in the config and roll back every touched item,
+            // so config and notes never disagree on the password.
+            const stuck: string[] = [];
+            for (const id of touchedNotes) {
+                try {
+                    await this.rekeyNote(id, nk, oldKey);
+                } catch (e) {
+                    stuck.push(id);
+                    console.error("[vault] master rollback failed", id, e);
+                }
+            }
+            for (const id of touchedSecrets) {
+                try {
+                    const data: SecretData = JSON.parse((await api.getAttrs(id))[ATTR_SECRET]);
+                    const value = await open(nk.key, data, "secret");
+                    await api.setAttrs(id, {[ATTR_SECRET]: JSON.stringify({v: 1, kdf: oldKey.kdf, ...await seal(oldKey.key, value, "secret")})});
+                } catch (e) {
+                    stuck.push(id);
+                    console.error("[vault] master rollback failed for secret", id, e);
+                }
+            }
+            const incomplete = stuck.length > 0;
+            if (incomplete) {
+                this.config.pendingRekey = {kind: "master", oldKdf: oldKey.kdf, newKdf: nk.kdf, ids: stuck};
+                await this.saveConfig();
+            }
+            showMessage(incomplete
+                ? `Vault: the master password change was incomplete and could not be fully rolled back; some items may need the new password. See the developer console.`
+                : "Vault: the master password was not changed; all items were restored to the old password.", 12000, "error");
+            return;
+        }
         this.config.master = {kdf: nk.kdf};
+        if (this.config.pendingRekey?.kind === "master") delete this.config.pendingRekey;
         await this.saveConfig();
         if (recoveryKey) await showRecoveryKey(recoveryKey, "your master password");
-        showMessage(failed
-            ? `Vault: master password changed, but ${failed} item(s) failed and still need the old password. See the developer console.`
-            : "Vault: master password changed.", failed ? 10000 : 3000, failed ? "error" : "info");
+        showMessage("Vault: master password changed.");
     }
 
     async removeMaster() {
@@ -1291,6 +1418,19 @@ export default class VaultPlugin extends Plugin {
         } catch (e) {
             console.warn("[vault] could not save the block after removing the slash command", e);
         }
+        // SiYuan sometimes rewrites the block from its own pending transaction after the
+        // dialog opens. Check the saved kramdown and strip the token again if it came back.
+        if (changed && api.isId(id)) {
+            void api.flushTransaction()
+                .then(() => api.getKramdowns([id]))
+                .then(async (kram) => {
+                    const md = kram[id];
+                    if (!md) return;
+                    const cleaned = md.replace(/[/、]([^\s/、]*)[\s\u200b]*$/, (whole, token: string) => isSlashToken(token) ? "" : whole);
+                    if (cleaned !== md) await api.updateMarkdown(id, cleaned);
+                })
+                .catch((e) => console.warn("[vault] could not verify slash command removal", e));
+        }
         return empty;
     }
 
@@ -1307,7 +1447,7 @@ export default class VaultPlugin extends Plugin {
         }
         if (!vk) return;
         try {
-            const data: SecretData = {v: 1, kdf: vk.kdf, ...await seal(vk.key, r.value)};
+            const data: SecretData = {v: 1, kdf: vk.kdf, ...await seal(vk.key, r.value, "secret")};
             await api.flushTransaction();
             const label = (r.label || "Secret").replace(/\n/g, " ");
             const newId = await api.insertAfter(blockId, `🔒 ${label}`);
@@ -1330,13 +1470,20 @@ export default class VaultPlugin extends Plugin {
             showMessage("Vault: this secret is damaged.", 5000, "error");
             return;
         }
+        // The attribute lives on a user-editable block: never hand a hostile or broken
+        // shape to the key derivation, and never prompt for a password for it.
+        if (!data || typeof data !== "object" || Array.isArray(data)
+            || data.v !== 1 || !validKdf(data.kdf) || !validSealed(data)) {
+            showMessage("Vault: this secret is damaged.", 5000, "error");
+            return;
+        }
         const master = this.isMaster(data.kdf);
         const vk = await this.askKey(data.kdf, `Reveal “${esc(label || "Secret")}”`,
             master ? "Enter your master password." : "Enter the password of this secret.", "Reveal", master ? {kind: "master"} : undefined);
         if (!vk) return;
         let value: string;
         try {
-            value = await open(vk.key, data);
+            value = await open(vk.key, data, "secret");
         } catch {
             showMessage("Vault: could not decrypt this secret.", 5000, "error");
             return;
@@ -1353,7 +1500,7 @@ export default class VaultPlugin extends Plugin {
         const r = await promptCreateSecret({masterAvailable: false, recoveryDefault: false, initial: {label, value}});
         if (!r) return;
         try {
-            const data: SecretData = {v: 1, kdf: vk.kdf, ...await seal(vk.key, r.value)};
+            const data: SecretData = {v: 1, kdf: vk.kdf, ...await seal(vk.key, r.value, "secret")};
             await api.updateMarkdown(blockId, `🔒 ${(r.label || "Secret").replace(/\n/g, " ")}`);
             await api.setAttrs(blockId, {[ATTR_SECRET]: JSON.stringify(data)});
             showMessage("Vault: secret updated.");
@@ -1403,8 +1550,7 @@ export default class VaultPlugin extends Plugin {
         }
         for (const [box, rec] of Object.entries(this.config.notebooks)) {
             if (rec.pub && !rec.locked) {
-                await this.encryptNotebook(box, true);
-                n++;
+                if (await this.encryptNotebook(box, true)) n++;
             }
         }
         // Single notes opened inside locked notebooks.
@@ -1509,6 +1655,9 @@ export default class VaultPlugin extends Plugin {
     }
 
     private async warnLeftUnlocked() {
+        if (this.config.pendingRekey) {
+            showMessage("Vault: a previous password change could not be fully rolled back. Some items may need a different password; check the developer console and the Vault menu before changing passwords again.", 15000, "error");
+        }
         try {
             const {notes, boxes} = await this.unlockedSummary();
             const parts = [notes.length && `${notes.length} note(s)`, boxes.length && `${boxes.length} notebook(s)`].filter(Boolean);
@@ -1527,13 +1676,13 @@ export default class VaultPlugin extends Plugin {
         if (p?.block?.rootID) {
             const e = this.effective(p.block.rootID, p.notebookId!);
             const label = {plain: "Protect current note…", unlocked: "Lock current note", locked: "Unlock current note…"}[e.state];
-            menu.addItem({icon: e.state === "locked" ? "iconUnlock" : "iconLock", label, accelerator: "⌥⌘L", click: () => this.onButton(p)});
+            menu.addItem({icon: e.state === "locked" ? "iconUnlock" : "iconLock", label, accelerator: LOCK_HOTKEY, click: () => this.onButton(p)});
         }
         const count = notes.length + boxes.length + this.views.size;
         menu.addItem({
             icon: "iconLock",
             label: count ? `Lock everything (${count} open)` : "Lock everything",
-            accelerator: "⇧⌥⌘L",
+            accelerator: LOCK_ALL_HOTKEY,
             click: async () => {
                 await this.lockAll("manual");
                 const rest = await this.unlockedSummary();

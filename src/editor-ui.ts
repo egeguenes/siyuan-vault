@@ -8,6 +8,7 @@
  */
 import {IProtyle} from "siyuan";
 import {bindPasswordFields, esc, passwordFieldHTML} from "./dialogs";
+import {t} from "./i18n";
 import {Scope} from "./vault";
 
 export type DocState = "plain" | "unlocked" | "locked";
@@ -60,14 +61,15 @@ export function showLockCard(p: IProtyle, o: LockCardOptions) {
     revokeView(ov);
 
     const scopeLabel = o.scope === "notebook"
-        ? `${icon("iconFiles")} Notebook · ${esc(o.notebookName || "notebook")}`
-        : `${icon("iconFile")} Note password`;
+        ? `${icon("iconFiles")} ${t("lockCard.notebook", "Notebook · {0}", esc(o.notebookName || "notebook"))}`
+        : `${icon("iconFile")} ${t("lockCard.notePassword", "Note password")}`;
     const sub = o.scope === "notebook"
-            ? "This note is in a locked notebook. Enter the notebook password."
-            : "This note is encrypted. Enter its password.";
-    const editLabel = o.singleNoteInNotebook ? "Unlock this note" : "Unlock to edit";
+            ? t("lockCard.notebookSub", "This note is in a locked notebook. Enter the notebook password.")
+            : t("lockCard.noteSub", "This note is encrypted. Enter its password.");
+    const editLabel = o.singleNoteInNotebook
+        ? t("lockCard.singleEdit", "Unlock this note") : t("lockCard.edit", "Unlock to edit");
     const [primary, secondary]: UnlockMode[] = o.defaultMode === "view" ? ["view", "edit"] : ["edit", "view"];
-    const label = (m: UnlockMode) => m === "view" ? "View read-only" : editLabel;
+    const label = (m: UnlockMode) => m === "view" ? t("lockCard.view", "View read-only") : editLabel;
     const ico = (m: UnlockMode) => m === "view" ? "iconEye" : "iconUnlock";
 
     ov.innerHTML = `<form class="vault-card" autocomplete="off">
@@ -80,7 +82,7 @@ export function showLockCard(p: IProtyle, o: LockCardOptions) {
     <button class="b3-button b3-button--outline vault-card__btn" type="button" data-mode="${secondary}">${icon(ico(secondary))}<span>${label(secondary)}</span></button>
     <div class="vault-error"></div>
     <div class="vault-card__foot">
-        ${o.hasRecovery ? `<a class="vault-link" data-k="rec">Forgot password?</a> · ` : ""}AES-256 · password never stored
+        ${o.hasRecovery ? `<a class="vault-link" data-k="rec">${t("lockCard.forgot", "Forgot password?")}</a> · ` : ""}AES-256 · password never stored
     </div>
 </form>`;
     const form = ov.querySelector("form")!;
@@ -97,7 +99,8 @@ export function showLockCard(p: IProtyle, o: LockCardOptions) {
         buttons.forEach((b) => b.disabled = true);
         const btn = buttons.find((b) => b.dataset.mode === mode)!;
         const html = btn.innerHTML;
-        btn.innerHTML = `<span class="vault-spinner"></span><span>${mode === "view" ? "Decrypting…" : "Unlocking…"}</span>`;
+        btn.innerHTML = `<span class="vault-spinner"></span><span>${mode === "view"
+            ? t("lockCard.decrypting", "Decrypting…") : t("lockCard.unlocking", "Unlocking…")}</span>`;
         err.textContent = "";
         const pw = input.value;
         input.value = ""; // don't leave the password sitting in the DOM
@@ -121,7 +124,7 @@ export function showLockCard(p: IProtyle, o: LockCardOptions) {
 
 // ---------------------------------------------------------------- busy
 
-export function showBusy(p: IProtyle, text = "Working…") {
+export function showBusy(p: IProtyle, text = t("busy.working", "Working…")) {
     const ov = overlay(p);
     if (ov.dataset.sig === "busy") return;
     ov.dataset.sig = "busy";
@@ -175,9 +178,9 @@ export function showView(p: IProtyle, o: {
     ov.innerHTML = `<div class="vault-view" tabindex="-1">
     <div class="vault-view__bar">
         ${icon("iconEye", "vault-view__icon")}
-        <div class="vault-view__text"><b>Read-only view</b><span>Decrypted in memory only; nothing is written to disk.</span></div>
-        <button class="b3-button b3-button--small b3-button--outline" data-k="edit">${icon("iconEdit")}<span>Unlock to edit</span></button>
-        <button class="b3-button b3-button--small" data-k="close">${icon("iconLock")}<span>Lock</span></button>
+        <div class="vault-view__text"><b>${t("view.badge", "Read-only view")}</b><span>${t("view.sub", "Decrypted in memory only; nothing is written to disk.")}</span></div>
+        <button class="b3-button b3-button--small b3-button--outline" data-k="edit">${icon("iconEdit")}<span>${t("view.edit", "Unlock to edit")}</span></button>
+        <button class="b3-button b3-button--small" data-k="close">${icon("iconLock")}<span>${t("view.lock", "Lock")}</span></button>
     </div>
     <div class="vault-view__title">${esc(o.title)}</div>
     <div class="protyle-wysiwyg vault-view__body" contenteditable="false"></div>
@@ -248,12 +251,14 @@ export function showBanner(p: IProtyle, o: {kind: BannerKind, notebookName?: str
     b.dataset.sig = sig;
     const nb = esc(o.notebookName || "notebook");
     const text = {
-        note: ["This note is unlocked", "Stored as plain text until you lock it."],
-        notebook: [`Notebook “${nb}” is unlocked`, "All of its notes are stored as plain text until you lock it."],
-        single: ["Unlocked for editing", `“${nb}” stays locked. This note is encrypted again when you close it.`],
-        pending: ["New note in a locked notebook", "It is encrypted automatically when you close it."],
+        note: [t("banner.note", "This note is unlocked"), t("banner.noteSub", "Stored as plain text until you lock it.")],
+        notebook: [t("banner.notebook", "Notebook “{0}” is unlocked", nb),
+            t("banner.notebookSub", "All of its notes are stored as plain text until you lock it.")],
+        single: [t("banner.single", "Unlocked for editing"), t("banner.singleSub", "“{0}” stays locked. This note is encrypted again when you close it.", nb)],
+        pending: [t("banner.pending", "New note in a locked notebook"), t("banner.pendingSub", "It is encrypted automatically when you close it.")],
     }[o.kind];
-    const btn = {note: "Lock now", notebook: "Lock notebook", single: "Lock now", pending: "Encrypt now"}[o.kind];
+    const btn = {note: t("banner.lockNow", "Lock now"), notebook: t("banner.lockNotebook", "Lock notebook"),
+        single: t("banner.lockNow", "Lock now"), pending: t("banner.encryptNow", "Encrypt now")}[o.kind];
     b.innerHTML = `${icon("iconUnlock", "vault-banner__icon")}
 <div class="vault-banner__text"><b>${text[0]}</b><span>${text[1]}</span></div>
 <span class="vault-banner__timer"></span>

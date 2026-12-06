@@ -26,14 +26,28 @@ function switchEl(checked: boolean) {
 }
 
 export function buildSettings(plugin: VaultPlugin): Setting {
-    // Draft values, applied on Save.
+    // Draft values, applied on Save. SiYuan builds action elements when the panel
+    // opens; the draft is wiped when the panel closes so changes from a cancelled
+    // visit can never leak into a later Save.
     const draft: Partial<Config> = {};
     const set = <K extends keyof Config>(k: K, v: Config[K]) => (draft as any)[k] = v;
+    let draftStarted = false;
+    const clearDraft = () => {
+        for (const k of Object.keys(draft)) delete (draft as any)[k];
+        draftStarted = false;
+    };
+    const beginDraft = () => {
+        if (draftStarted) return;
+        draftStarted = true;
+        clearDraft();
+    };
 
     const setting = new Setting({
         width: "min(820px, 94vw)",
+        destroyCallback: () => clearDraft(),
         confirmCallback: async () => {
             Object.assign(plugin.config, draft);
+            clearDraft();
             await plugin.saveConfig();
             plugin.refreshAll();
         },
@@ -45,7 +59,7 @@ export function buildSettings(plugin: VaultPlugin): Setting {
         title: "When I enter a password on the lock screen",
         description: "<b>View read-only</b> is the safest: the decrypted note exists only in memory and nothing is written to disk. <b>Unlock to edit</b> decrypts the note so you can change it. The other choice stays available as a second button.",
         createActionElement: () => {
-            for (const k of Object.keys(draft)) delete (draft as any)[k]; // panel (re)opened: drop unsaved changes
+            beginDraft(); // panel (re)opened: drop unsaved changes
             const s = el("select", "b3-select fn__flex-center fn__size200");
             s.innerHTML = `<option value="view">View read-only</option><option value="edit">Unlock to edit</option>`;
             s.value = plugin.config.defaultUnlock;

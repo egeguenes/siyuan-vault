@@ -15,9 +15,19 @@ export class TreeBadges {
 
     start() {
         this.observer = new MutationObserver((muts) => {
-            if (muts.some((m) => (m.target as Element).closest?.(".file-tree"))) this.schedule();
+            const relevant = muts.some((m) => {
+                if ((m.target as Element).closest?.(".file-tree")) return true;
+                const nodes = [...m.addedNodes, ...m.removedNodes];
+                return nodes.some((n) => n instanceof Element &&
+                    (n.matches?.(".file-tree, ul[data-url], li[data-node-id]") ||
+                        !!n.querySelector?.(".file-tree, ul[data-url], li[data-node-id]")));
+            });
+            if (relevant) this.schedule();
         });
-        this.observer.observe(document.body, {childList: true, subtree: true});
+        // Only tree structure and ids matter; ignore editor typing and style churn.
+        this.observer.observe(document.body, {
+            childList: true, subtree: true, attributes: true, attributeFilter: ["data-url", "data-node-id"],
+        });
         this.schedule();
     }
 

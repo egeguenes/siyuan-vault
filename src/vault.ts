@@ -15,7 +15,9 @@
  * interruption can leave duplicates but never loses data.
  */
 import * as api from "./api";
-import {KdfParams, open, openBytes, seal, Sealed, sealBytes, toB64} from "./crypto";
+import {
+    KdfParams, open, openBytes, pubMatches, seal, Sealed, sealBytes, toB64, validKdf, validSealed,
+} from "./crypto";
 
 export type Scope = "note" | "notebook";
 
@@ -23,6 +25,7 @@ export const ATTR_SCOPE = "custom-vault";
 export const ATTR_STATE = "custom-vault-state";
 export const ATTR_KDF = "custom-vault-kdf";
 export const ATTR_RELOCK = "custom-vault-relock";
+export const ATTR_PUBHASH = "custom-vault-pubhash";
 
 export const HIDDEN_TITLE = "🔒 Locked note";
 const ASSET_STORE = "/data/storage/vault-assets";
@@ -50,6 +53,8 @@ export interface NotePkHeader {
     pub: string;
     priv: Sealed;
     wk: string;
+    /** SHA-256 of the DER public key; lets a passwordless lock detect a swapped key. */
+    pubHash?: string;
 }
 
 export type NoteHeader = NoteSealedHeader | NotePkHeader;
@@ -61,6 +66,7 @@ export interface NotebookHeader {
     pub: string;
     priv: Sealed;
     wk: string;
+    pubHash?: string;
 }
 
 export type Header = NoteHeader | NotebookHeader;
@@ -78,6 +84,7 @@ export interface RelockInfo {
     kdf: KdfParams;
     pub: string;
     priv: Sealed;
+    pubHash?: string;
 }
 
 /** The doc holds ciphertext AND other blocks (interrupted lock/unlock, late edits, sync merge). */
@@ -137,7 +144,7 @@ export async function inspectDoc(docId: string): Promise<{blob: Blob | null, pla
                 parsed = JSON.parse(m[1]);
             } catch { /* not ours */ }
         }
-        if (parsed && typeof parsed === "object" && typeof (parsed as any).ct === "string") {
+        if (parsed && typeof parsed === "object" && ((parsed as any).v === 1 || (parsed as any).v === 2) && isBlob(parsed)) {
             blob ??= parsed;
             placeholderIds.push(c.id);
         } else if (NOTICE_RE.test(k.trimStart())) {
@@ -149,9 +156,26 @@ export async function inspectDoc(docId: string): Promise<{blob: Blob | null, pla
     return {blob, placeholderIds, otherIds, kram};
 }
 
+/** Structural check: never trust a blob just because it contains a `ct` string. */
+export function isBlob(value: unknown): value is Blob {
+    if (!value || typeof value !== "object") return false;
+    const b = value as Blob;
+    return (b.v === 1 || b.v === 2) && (b.scope === "note" || b.scope === "notebook")
+        && validSealed(b) && validKdf(b.kdf)
+        && (!hasKeyPair(b) || (validSealed(b.priv) && typeof b.wk === "string" && b.wk.length > 0));
+}
+
+/** Verify a blob before treating it as proof that a note is locked. */
+export async function verifyBlobHeader(blob: Blob): Promise<void> {
+    if (!isBlob(blob)) throw new Error("the encrypted data in this note is malformed; nothing was changed");
+    if (hasKeyPair(blob) && !await pubMatches(blob.pub, blob.pubHash)) {
+        throw new Error("the stored public key does not match its fingerprint (possible tampering); nothing was changed");
+    }
+}
+
 /** Decrypt the payload of a blob (no writes). */
 export async function openPayload(blob: Blob, dek: CryptoKey): Promise<Payload> {
-    return JSON.parse(await open(dek, blob));
+    return JSON.parse(await open(dek, blob, "payload"));
 }
 
 async function writeBlob(docId: string, blob: Blob, oldIds: string[]) {
@@ -180,10 +204,23 @@ export async function lockDoc(docId: string, header: Header, dek: CryptoKey, opt
 
     const start = await inspectDoc(docId);
     if (start.blob) {
-        // Already contains ciphertext (e.g. an earlier run was interrupted). Only accept it as
-        // locked if nothing else is in the doc; never mark plain text as locked.
+        // Already contains ciphertext (e.g. an earlier run was interrupted). Never mark plain
+        // text as locked, and never replace the header: the existing ciphertext is encrypted
+        // with the DEK from *its* header, not with the fresh DEK the caller brought along.
+        await verifyBlobHeader(start.blob);
         if (start.otherIds.length) throw new MixedContentError(start.otherIds);
-        await setLockedAttrs(docId, header);
+        if (hasKeyPair(header) && hasKeyPair(start.blob) && header.pub !== start.blob.pub) {
+            throw new Error("this note is already encrypted with a different key; nothing was changed");
+        }
+        const b = start.blob;
+        const existing: Header = b.scope === "note"
+            ? hasKeyPair(b)
+                ? {scope: "note", kdf: b.kdf, pub: b.pub, priv: b.priv, wk: b.wk, pubHash: b.pubHash}
+                : {scope: "note", kdf: b.kdf} as NoteSealedHeader
+            : hasKeyPair(b)
+                ? {scope: "notebook", kdf: b.kdf, pub: b.pub, priv: b.priv, wk: b.wk, pubHash: b.pubHash}
+                : {scope: "notebook", kdf: b.kdf} as NotebookHeader;
+        await setLockedAttrs(docId, existing);
         return;
     }
 
@@ -217,8 +254,8 @@ export async function lockDoc(docId: string, header: Header, dek: CryptoKey, opt
 
     const sealPayload = async () => {
         const json = JSON.stringify(payload);
-        const sealed = await seal(dek, json);
-        if (await open(dek, sealed) !== json) throw new Error("encryption self-check failed");
+        const sealed = await seal(dek, json, "payload");
+        if (await open(dek, sealed, "payload") !== json) throw new Error("encryption self-check failed");
         return {v: 2, ...header, ...sealed} as BlobV2;
     };
 
@@ -238,18 +275,29 @@ export async function lockDoc(docId: string, header: Header, dek: CryptoKey, opt
         await writeBlob(docId, await sealPayload(), [...now.placeholderIds, ...now.otherIds]);
     }
 
-    for (const a of payload.assets ?? []) await api.removeFile("/data/" + a.orig).catch(() => undefined);
     if (payload.title) await api.renameDoc(docId, HIDDEN_TITLE).catch(() => undefined);
     await setLockedAttrs(docId, header);
+    // Mark locked before removing originals: a failure here must not make the doc look
+    // unlocked while its body is ciphertext. Report it loudly, because a plaintext
+    // copy of the attachment is still on disk.
+    for (const a of payload.assets ?? []) {
+        try {
+            await api.removeFile("/data/" + a.orig);
+        } catch (e) {
+            throw new Error(`the note was locked, but the original attachment ${a.orig} could not be deleted; a plaintext copy remains on disk: ${e}`);
+        }
+    }
 }
 
-async function setLockedAttrs(docId: string, header: {scope: Scope, kdf: KdfParams}) {
-    await api.setAttrs(docId, {
+async function setLockedAttrs(docId: string, header: Header) {
+    const attrs: Record<string, string> = {
         [ATTR_SCOPE]: header.scope,
         [ATTR_STATE]: "locked",
         [ATTR_KDF]: header.scope === "note" ? JSON.stringify(header.kdf) : "",
         [ATTR_RELOCK]: "",
-    });
+    };
+    attrs[ATTR_PUBHASH] = hasKeyPair(header) ? (header.pubHash ?? "") : "";
+    await api.setAttrs(docId, attrs);
 }
 
 /** Decrypt a document body in place. `getDek` turns the blob into its content key (throws on a wrong key). */
@@ -269,8 +317,17 @@ export async function unlockDoc(docId: string, getDek: (blob: Blob) => Promise<C
         const enc = await api.getFile(a.stored);
         if (enc) await api.putFile("/data/" + a.orig, await openBytes(dek, enc));
     }
-    if (payload.md.trim()) await api.appendMarkdown(docId, payload.md);
-    await api.flushTransaction();
+    if (payload.md.trim()) {
+        await api.appendMarkdown(docId, payload.md);
+        await api.flushTransaction();
+        // The lock path verifies its write before deleting the plain text; unlock must
+        // verify too, or an append that was acknowledged but not persisted would destroy
+        // the only sealed copy of the note.
+        const kids = await api.getChildBlocks(docId);
+        if (!kids.some((c) => !found.placeholderIds.includes(c.id))) {
+            throw new Error("decrypted text was not written; the note was left locked");
+        }
+    }
     for (const id of found.placeholderIds) await api.deleteBlock(id);
     if (payload.title) await api.renameDoc(docId, payload.title).catch(() => undefined);
     for (const a of payload.assets ?? []) await api.removeFile(a.stored).catch(() => undefined);
@@ -308,28 +365,32 @@ export interface DocStatus {
     scope: Scope | null;
     state: "locked" | "unlocked" | null;
     kdf: KdfParams | null;
+    pubHash?: string;
 }
 
 export async function docStatus(docId: string): Promise<DocStatus> {
     const a = await api.getAttrs(docId);
     let kdf: KdfParams | null = null;
     try {
-        kdf = a[ATTR_KDF] ? JSON.parse(a[ATTR_KDF]) : null;
+        const parsed = a[ATTR_KDF] ? JSON.parse(a[ATTR_KDF]) : null;
+        if (validKdf(parsed)) kdf = parsed;
     } catch { /* ignore */ }
     const scope = a[ATTR_SCOPE] === "note" || a[ATTR_SCOPE] === "notebook" ? a[ATTR_SCOPE] as Scope : null;
     const state = a[ATTR_STATE] === "locked" || a[ATTR_STATE] === "unlocked" ? a[ATTR_STATE] as any : null;
-    return {scope, state, kdf};
+    return {scope, state, kdf, pubHash: a[ATTR_PUBHASH] || undefined};
 }
 
 /** Remove vault metadata from an unlocked doc (makes it a normal note again). */
 export const clearDocAttrs = (docId: string) =>
-    api.setAttrs(docId, {[ATTR_SCOPE]: "", [ATTR_STATE]: "", [ATTR_KDF]: "", [ATTR_RELOCK]: ""});
+    api.setAttrs(docId, {[ATTR_SCOPE]: "", [ATTR_STATE]: "", [ATTR_KDF]: "", [ATTR_RELOCK]: "", [ATTR_PUBHASH]: ""});
 
 /** Relock info of an unlocked note, or null (none / malformed). */
 export async function readRelock(docId: string): Promise<RelockInfo | null> {
     try {
-        const r = JSON.parse((await api.getAttrs(docId))[ATTR_RELOCK] || "null");
-        if (r && typeof r.pub === "string" && r.priv?.iv && r.priv?.ct && r.kdf?.salt && r.kdf?.check) return r;
+        const attrs = await api.getAttrs(docId);
+        const r = JSON.parse(attrs[ATTR_RELOCK] || "null");
+        if (r && typeof r.pub === "string" && !r.pubHash && attrs[ATTR_PUBHASH]) r.pubHash = attrs[ATTR_PUBHASH];
+        if (r && typeof r.pub === "string" && validSealed(r.priv) && validKdf(r.kdf)) return r as RelockInfo;
     } catch { /* malformed */ }
     return null;
 }
