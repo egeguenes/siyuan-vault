@@ -10,11 +10,13 @@
  * private keys are derived for one operation and then dropped; they are never cached.
  * No key material is kept in memory at all: every protected note and notebook has a public
  * key, so locking (manual, idle, lock screen, startup) never needs the password, and a note
- * left unlocked by a crash/restart/plugin reload is locked again on the next start.
+ * left unlocked by a crash/restart/plugin reload is locked again on the next start — unless
+ * "Re-lock what was left unlocked" is turned off in the settings, in which case the unlocked
+ * state persists and such a note opens as plain text.
  * A doc is only marked "locked" after it has been read back and holds nothing but ciphertext.
  */
 import {
-    confirm, getActiveEditor, getAllEditor, hideMessage, IMenu, IProtyle, Menu, openTab, Plugin, Protyle, showMessage,
+    confirm, getActiveEditor, getAllEditor, getAllTabs, hideMessage, IMenu, IProtyle, Menu, openTab, Plugin, Protyle, showMessage,
 } from "siyuan";
 import * as api from "./api";
 import {sanitizeConfig} from "./config";
@@ -74,6 +76,12 @@ export interface RekeyJournal {
 export interface Config {
     autoLockMinutes: number;
     lockOnHide: boolean;
+    /**
+     * Re-lock on the next start everything that was still unlocked when SiYuan closed
+     * (notes with their own password and unlocked notebooks). When false, the unlocked
+     * state persists across restarts: such items open as plain text, without a password.
+     */
+    relockOnStartup: boolean;
     defaultUnlock: UnlockMode;
     autoEncrypt: boolean;
     hideTitles: boolean;
@@ -114,7 +122,7 @@ const isSlashToken = (t: string) => {
 
 export default class VaultPlugin extends Plugin {
     config: Config = {
-        autoLockMinutes: 10, lockOnHide: false, defaultUnlock: "view", autoEncrypt: true,
+        autoLockMinutes: 10, lockOnHide: false, relockOnStartup: true, defaultUnlock: "view", autoEncrypt: true,
         hideTitles: false, encryptAssets: false, recoveryKeys: true, cascadeRemove: false, notebooks: {},
     };
     private busy = new Set<string>();
@@ -122,6 +130,8 @@ export default class VaultPlugin extends Plugin {
     private views = new Map<string, string>();
     private status = new Map<string, {scope: Scope | null, state: "locked" | "unlocked" | null}>();
     private markedAt = new Map<string, number>();
+    /** Tab header last right-clicked, so the tab menu can be extended for that note. */
+    private tabMenuTabId: string | null = null;
     /** Guards against an older async refresh overwriting a newer one for the same editor. */
     private refreshSeq = new Map<IProtyle, number>();
     /** Editors Vault switched to read-only (so we never re-enable one the user made read-only). */
@@ -155,6 +165,7 @@ export default class VaultPlugin extends Plugin {
         this.eventBus.on("open-menu-doctree", this.onDocTreeMenu);
         this.eventBus.on("click-editortitleicon", this.onTitleMenu);
         this.eventBus.on("click-editorcontent", this.onEditorClick);
+        this.eventBus.on("common-menu-open", this.onCommonMenu);
         this.eventBus.on("lock-screen", this.onLockScreen);
         this.eventBus.on("sync-end", this.onSyncEnd);
 
@@ -186,6 +197,8 @@ export default class VaultPlugin extends Plugin {
         this.setting = buildSettings(this);
         for (const ev of ACTIVITY_EVENTS) window.addEventListener(ev, this.onActivity, {passive: true, capture: true});
         document.addEventListener("visibilitychange", this.onVisibility);
+        // Capture which tab header is right-clicked before SiYuan builds its menu (see onCommonMenu).
+        document.addEventListener("contextmenu", this.onTabContextMenu, true);
         this.tick = window.setInterval(this.onTick, 1000);
     }
 
@@ -213,10 +226,12 @@ export default class VaultPlugin extends Plugin {
         this.eventBus.off("open-menu-doctree", this.onDocTreeMenu);
         this.eventBus.off("click-editortitleicon", this.onTitleMenu);
         this.eventBus.off("click-editorcontent", this.onEditorClick);
+        this.eventBus.off("common-menu-open", this.onCommonMenu);
         this.eventBus.off("lock-screen", this.onLockScreen);
         this.eventBus.off("sync-end", this.onSyncEnd);
         for (const ev of ACTIVITY_EVENTS) window.removeEventListener(ev, this.onActivity, {capture: true});
         document.removeEventListener("visibilitychange", this.onVisibility);
+        document.removeEventListener("contextmenu", this.onTabContextMenu, true);
         clearInterval(this.tick);
         clearInterval(this.slowTimer);
         this.tree.stop();
@@ -349,7 +364,7 @@ export default class VaultPlugin extends Plugin {
             if (!p) return "";
             const e = this.effective(p.block.rootID!, p.notebookId!);
             if (e.banner === "pending" || e.banner === "single") return this.config.autoEncrypt ? "" : "Auto-encrypt is off";
-            if (m <= 0) return "Auto-lock off";
+            if (m <= 0) return ""; // unlocked banners are hidden when auto-lock is off
             const left = this.idleRemainingMs();
             return left < 60_000 ? `Locking in ${Math.max(0, Math.ceil(left / 1000))}s…` : `Auto-locks after ${m} min idle`;
         });
@@ -420,7 +435,7 @@ export default class VaultPlugin extends Plugin {
             this.views.delete(p.id);
             hideMask(p);
             this.thawEditor(p);
-            if (e.state === "unlocked") {
+            if (e.state === "unlocked" && this.config.autoLockMinutes > 0) {
                 showBanner(p, {
                     kind: e.banner!,
                     notebookName: this.boxName(box),
@@ -1526,41 +1541,50 @@ export default class VaultPlugin extends Plugin {
                 n++;
             }
         }
-        // Notes with their own password that are unlocked — from this session or an earlier one.
-        const notes = new Set<string>();
-        for (const [id, s] of this.status) if (s.scope === "note" && s.state === "unlocked") notes.add(id);
-        for (const r of (await this.unlockedSummary().catch(() => null))?.notes ?? []) notes.add(r.id);
-        for (const id of notes) {
-            try {
-                const st = await docStatus(id);
-                if (st.scope !== "note" || st.state !== "unlocked") continue;
-                const rl = await readRelock(id);
-                if (!rl) {
-                    legacy++;
-                    continue;
+        // "Keep the unlocked state across restarts": on a start or a shutdown, leave notes with
+        // their own password and unlocked notebooks as they are (plain text on disk).
+        const persistUnlocked = !this.config.relockOnStartup && (reason === "startup" || reason === "unload");
+        if (!persistUnlocked) {
+            // Notes with their own password that are unlocked — from this session or an earlier one.
+            const notes = new Set<string>();
+            for (const [id, s] of this.status) if (s.scope === "note" && s.state === "unlocked") notes.add(id);
+            for (const r of (await this.unlockedSummary().catch(() => null))?.notes ?? []) notes.add(r.id);
+            for (const id of notes) {
+                try {
+                    const st = await docStatus(id);
+                    if (st.scope !== "note" || st.state !== "unlocked") continue;
+                    const rl = await readRelock(id);
+                    if (!rl) {
+                        legacy++;
+                        continue;
+                    }
+                    const {header, dek} = await this.noteHeaderFromRelock(rl);
+                    if (await this.run(id, {docs: [id]}, () => lockDoc(id, header, dek, this.lockOptions()))) {
+                        this.mark(id, {scope: "note", state: "locked"});
+                        n++;
+                    }
+                } catch (e) {
+                    console.error("[vault] lock failed for", id, e);
                 }
-                const {header, dek} = await this.noteHeaderFromRelock(rl);
-                if (await this.run(id, {docs: [id]}, () => lockDoc(id, header, dek, this.lockOptions()))) {
-                    this.mark(id, {scope: "note", state: "locked"});
-                    n++;
+            }
+            for (const [box, rec] of Object.entries(this.config.notebooks)) {
+                if (rec.pub && !rec.locked) {
+                    if (await this.encryptNotebook(box, true)) n++;
                 }
-            } catch (e) {
-                console.error("[vault] lock failed for", id, e);
             }
         }
-        for (const [box, rec] of Object.entries(this.config.notebooks)) {
-            if (rec.pub && !rec.locked) {
-                if (await this.encryptNotebook(box, true)) n++;
-            }
-        }
-        // Single notes opened inside locked notebooks.
-        for (const [box, rec] of Object.entries(this.config.notebooks)) {
-            if (!rec.locked || !rec.pub) continue;
-            for (const p of this.editors(undefined, box)) {
-                const docId = p.block?.rootID;
-                if (docId && (await this.freshEffective(docId, box)).state === "unlocked") {
-                    await this.encryptDocInNotebook(docId, box, false);
-                    n++;
+        // Single notes opened inside locked notebooks. Closing SiYuan is a "close" like closing
+        // the tab is, so with "Keep locked notebooks locked" off they stay unlocked here too;
+        // an explicit "lock everything" (manual, idle, hidden, lock screen) still locks them.
+        if (this.config.autoEncrypt || (reason !== "unload" && reason !== "startup")) {
+            for (const [box, rec] of Object.entries(this.config.notebooks)) {
+                if (!rec.locked || !rec.pub) continue;
+                for (const p of this.editors(undefined, box)) {
+                    const docId = p.block?.rootID;
+                    if (docId && (await this.freshEffective(docId, box)).state === "unlocked") {
+                        await this.encryptDocInNotebook(docId, box, false);
+                        n++;
+                    }
                 }
             }
         }
@@ -1642,6 +1666,60 @@ export default class VaultPlugin extends Plugin {
         const {menu, protyle} = e.detail;
         const docId = protyle?.block?.rootID;
         if (api.isId(docId)) this.addVaultSubmenu(menu, this.noteMenu(docId, protyle.notebookId));
+    };
+
+    /** Remember the tab header under the cursor; SiYuan opens the tab menu right after. */
+    private onTabContextMenu = (e: MouseEvent) => {
+        const el = (e.target as HTMLElement)?.closest?.('[data-type="tab-header"][data-id]') as HTMLElement | null;
+        this.tabMenuTabId = el?.getAttribute("data-id") || null;
+    };
+
+    /** The doc a tab holds: from its live editor, or from the layout data of a tab that was never opened. */
+    private async tabDoc(tabId: string): Promise<{docId: string, box: string} | null> {
+        const tabs = typeof getAllTabs === "function" ? (getAllTabs() as any[]) : [];
+        const tab = tabs.find((t) => t?.id === tabId);
+        if (!tab) return null;
+        const p = tab.model?.editor?.protyle;
+        if (api.isId(p?.block?.rootID)) return {docId: p.block.rootID, box: p.notebookId || ""};
+        try {
+            const init = JSON.parse(tab.headElement?.getAttribute?.("data-initdata") || "null");
+            const docId = init?.instance === "Editor" ? (init.rootId || init.blockId) : "";
+            if (!api.isId(docId)) return null;
+            const rows = await api.sql(`SELECT box FROM blocks WHERE id = '${docId}' LIMIT 1`).catch(() => []);
+            return {docId, box: rows?.[0]?.box || ""};
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * Add the Vault lock action to SiYuan's tab right-click menu. SiYuan hands the raw menu
+     * element to every plugin (event "common-menu-open", name "tab" for the tab menu), so the
+     * item's DOM is built here in the same shape the kernel uses for its own items.
+     */
+    private onCommonMenu = (e: CustomEvent<{menu: HTMLElement, name: string | null}>) => {
+        const {menu, name} = e.detail ?? {};
+        if (name !== "tab" || !menu) return;
+        const tabId = this.tabMenuTabId;
+        this.tabMenuTabId = null;
+        if (!tabId) return;
+        void this.tabDoc(tabId).then((d) => {
+            if (!d || !menu.isConnected) return;
+            const item = this.noteMenu(d.docId, d.box)[0];
+            const items = menu.lastElementChild as HTMLElement | null;
+            if (!item || !items) return;
+            const sep = document.createElement("button");
+            sep.className = "b3-menu__separator";
+            const btn = document.createElement("button");
+            btn.className = "b3-menu__item";
+            btn.innerHTML = `${item.icon ? `<svg class="b3-menu__icon"><use xlink:href="#${item.icon}"></use></svg>` : ""}
+<span class="b3-menu__label">${item.label}</span>`;
+            btn.addEventListener("click", (ev) => {
+                (window as any).siyuan?.menus?.menu?.remove?.(); // close the menu like kernel items do
+                item.click?.(btn, ev);
+            });
+            items.append(sep, btn);
+        });
     };
 
     async unlockedSummary() {

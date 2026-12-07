@@ -47,6 +47,7 @@ export function sanitizeConfig(value: unknown, base: Config): Config {
         ...base,
         autoLockMinutes: number(s.autoLockMinutes, base.autoLockMinutes, 0, 1440),
         lockOnHide: bool(s.lockOnHide, base.lockOnHide),
+        relockOnStartup: bool(s.relockOnStartup, base.relockOnStartup),
         defaultUnlock: s.defaultUnlock === "edit" ? "edit" : "view",
         autoEncrypt: bool(s.autoEncrypt, base.autoEncrypt),
         hideTitles: bool(s.hideTitles, base.hideTitles),

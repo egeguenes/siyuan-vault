@@ -24,6 +24,9 @@ export const setFailFileRemoval = (v: boolean) => { failFileRemoval = v; };
 let failAppend = false;
 /** Simulate a write the kernel acknowledged but never persisted. */
 export const setFailAppend = (v: boolean) => { failAppend = v; };
+let failRenameCount = 0;
+/** Make the next n renameDoc calls fail, simulating a busy file tree. */
+export const setFailRename = (n: number) => { failRenameCount = n; };
 let flushHook: (() => void) | null = null;
 export const setFlushHook = (fn: (() => void) | null) => { flushHook = fn; };
 
@@ -40,6 +43,7 @@ export function reset() {
     sqlHandler = () => [];
     failFileRemoval = false;
     failAppend = false;
+    failRenameCount = 0;
     flushHook = null;
     seq = 0;
 }
@@ -112,7 +116,13 @@ export async function deleteBlock(id: string) {
     }
 }
 export async function updateMarkdown(id: string, data: string) { setBlockMd(id, data); }
-export async function renameDoc(id: string, title: string) { await setAttrs(id, {title}); }
+export async function renameDoc(id: string, title: string) {
+    if (failRenameCount > 0) {
+        failRenameCount--;
+        throw new Error("file tree is busy");
+    }
+    await setAttrs(id, {title});
+}
 export async function assetOwners(path: string) { return assetOwnersMap.get(path) ?? []; }
 export async function getFile(path: string) { return files.get(path) ?? null; }
 export async function putFile(path: string, data: Uint8Array<ArrayBuffer>) { files.set(path, data.slice()); }

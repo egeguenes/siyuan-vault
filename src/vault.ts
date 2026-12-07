@@ -193,6 +193,25 @@ async function writeBlob(docId: string, blob: Blob, oldIds: string[]) {
 const settle = () => new Promise((r) => setTimeout(r, 150));
 
 /**
+ * Rename a doc, retrying a few times: right after our own block writes the kernel can
+ * briefly fail to load the doc tree, so a single call loses the rename "sometimes".
+ * Returns null on success, or the last error message.
+ */
+async function renameDocRetry(docId: string, title: string): Promise<string | null> {
+    let last = "no response";
+    for (let i = 0; i < 3; i++) {
+        try {
+            await api.renameDoc(docId, title);
+            return null;
+        } catch (e) {
+            last = String((e as any)?.message ?? e);
+            await settle();
+        }
+    }
+    return last;
+}
+
+/**
  * Encrypt a document body in place.
  *
  * The doc is only marked "locked" once it has been read back and contains nothing but the
@@ -275,8 +294,13 @@ export async function lockDoc(docId: string, header: Header, dek: CryptoKey, opt
         await writeBlob(docId, await sealPayload(), [...now.placeholderIds, ...now.otherIds]);
     }
 
-    if (payload.title) await api.renameDoc(docId, HIDDEN_TITLE).catch(() => undefined);
+    // Report a failed title hiding loudly: the content is encrypted, but the real title
+    // stays visible — the user must know (same policy as the attachment removal below).
+    const titleErr = payload.title ? await renameDocRetry(docId, HIDDEN_TITLE) : null;
     await setLockedAttrs(docId, header);
+    if (titleErr) {
+        throw new Error(`the note was locked, but its title could not be hidden (the real title is still shown): ${titleErr}`);
+    }
     // Mark locked before removing originals: a failure here must not make the doc look
     // unlocked while its body is ciphertext. Report it loudly, because a plaintext
     // copy of the attachment is still on disk.
@@ -317,6 +341,7 @@ export async function unlockDoc(docId: string, getDek: (blob: Blob) => Promise<C
         const enc = await api.getFile(a.stored);
         if (enc) await api.putFile("/data/" + a.orig, await openBytes(dek, enc));
     }
+    const added: Array<{id: string}> = [];
     if (payload.md.trim()) {
         await api.appendMarkdown(docId, payload.md);
         await api.flushTransaction();
@@ -324,12 +349,22 @@ export async function unlockDoc(docId: string, getDek: (blob: Blob) => Promise<C
         // verify too, or an append that was acknowledged but not persisted would destroy
         // the only sealed copy of the note.
         const kids = await api.getChildBlocks(docId);
-        if (!kids.some((c) => !found.placeholderIds.includes(c.id))) {
+        for (const c of kids) if (!found.placeholderIds.includes(c.id)) added.push(c);
+        if (!added.length) {
             throw new Error("decrypted text was not written; the note was left locked");
         }
     }
+    // Restore the title *before* touching the ciphertext. If the kernel refuses, roll the
+    // appended text back and leave the note locked: the real title then stays safely
+    // inside the encrypted payload instead of being lost, and unlocking can be retried.
+    if (payload.title) {
+        const err = await renameDocRetry(docId, payload.title);
+        if (err) {
+            for (const b of added) await api.deleteBlock(b.id).catch(() => undefined);
+            throw new Error(`could not restore this note's title (${err}); the note was left locked — nothing was lost, try again`);
+        }
+    }
     for (const id of found.placeholderIds) await api.deleteBlock(id);
-    if (payload.title) await api.renameDoc(docId, payload.title).catch(() => undefined);
     for (const a of payload.assets ?? []) await api.removeFile(a.stored).catch(() => undefined);
 
     const rl = found.blob.scope === "note" && relock ? await relock(found.blob) : null;

@@ -12,7 +12,7 @@ import {
     addBlock, DEFAULT_BOX, failAttrsOnceFor, newDoc, reset, setSqlHandler,
 } from "./mock-api.ts";
 import {setNextNewPassword, setNextRecoveryKey} from "./dialogs-stub.ts";
-import {messages} from "./siyuan-stub.ts";
+import {editors, messages} from "./siyuan-stub.ts";
 
 const password = "a long test password";
 
@@ -87,8 +87,38 @@ test("lockAll survives a tampered relock fingerprint without corrupting the note
     assert.equal(found, null, "ciphertext must not be replaced by a key we could not verify");
 });
 
-test("lockAll folds edits made after unlocking into the new ciphertext", async () => {
+test("by default a restart re-locks notes that were left unlocked", async () => {
     reset(); messages.length = 0;
+    const {doc, dek, relock} = await protectedNote();
+    await unlockDoc(doc, async () => dek, async () => relock);
+    const plugin = new VaultPlugin({} as any);
+    markUnlocked(plugin, doc);
+
+    await plugin.lockAll("startup");
+
+    assert.equal((await docStatus(doc)).state, "locked");
+});
+
+test("the unlocked state persists across a restart when re-locking on startup is off", async () => {
+    reset(); messages.length = 0;
+    const {doc, dek, relock} = await protectedNote();
+    await unlockDoc(doc, async () => dek, async () => relock);
+    const plugin = new VaultPlugin({} as any);
+    markUnlocked(plugin, doc);
+    plugin.config.relockOnStartup = false;
+
+    await plugin.lockAll("startup");
+    assert.equal((await docStatus(doc)).state, "unlocked", "a start must not re-lock it");
+
+    await plugin.lockAll("unload");
+    assert.equal((await docStatus(doc)).state, "unlocked", "a shutdown must not re-lock it either");
+
+    // Locking by hand still works and is not affected by the setting.
+    await plugin.lockAll("manual");
+    assert.equal((await docStatus(doc)).state, "locked");
+});
+
+test("lockAll folds edits made after unlocking into the new ciphertext", async () => {    reset(); messages.length = 0;
     const {doc, vk, dek, relock} = await protectedNote();
     await unlockDoc(doc, async () => dek, async () => relock);
     addBlock(doc, "late plain text");
@@ -247,6 +277,53 @@ test("sweep encrypts a new note left in a locked notebook", async () => {
     const found = await readBlob(doc);
     assert.ok(found);
     assert.equal((found.blob as any).scope, "notebook");
+});
+
+test("a shutdown leaves single notes in locked notebooks alone when auto-encrypt is off", async () => {
+    reset(); messages.length = 0; editors.length = 0;
+    const {vk} = await createKey(password, true);
+    const kp = await newNotebookKeyPair(vk.key);
+    const box = DEFAULT_BOX;
+    const doc = newDoc(undefined, box);
+    addBlock(doc, "notebook note");
+    const {dek, raw} = await newDek();
+    await lockDoc(doc, {scope: "notebook", kdf: vk.kdf, pub: kp.pub, priv: kp.priv, pubHash: kp.pubHash,
+        wk: await wrap(kp.pub, raw)}, dek);
+    await unlockDoc(doc, async () => dek); // what "Unlock this note" leaves on disk
+    const plugin = new VaultPlugin({} as any);
+    plugin.config.notebooks[box] = {kdf: vk.kdf, pub: kp.pub, priv: kp.priv, pubHash: kp.pubHash, locked: true};
+    (plugin as any).refreshAll = () => undefined; // no real editor DOM in the test
+    editors.push({protyle: {
+        id: "test-editor",
+        block: {rootID: doc},
+        notebookId: box,
+        element: {isConnected: true, style: {}, dataset: {}, querySelector: () => null, appendChild: () => {},
+            classList: {add: () => {}, remove: () => {}, toggle: () => {}}},
+    }});
+
+    try {
+        // With auto-encrypt on (the default) closing SiYuan still re-encrypts the open note.
+        await plugin.lockAll("unload");
+        assert.equal((await docStatus(doc)).state, "locked");
+        // Re-encryption wrapped a fresh content key, so open it through the notebook private key.
+        const openAgain = async () => {
+            const blob = (await readBlob(doc))!.blob as any;
+            const key = await unlockKey(password, vk.kdf);
+            return unwrapNotebookDek(await openPrivateKey(key!.key, kp.priv), blob.wk);
+        };
+        await unlockDoc(doc, openAgain);
+
+        // With it off, a shutdown must leave the note unlocked, just like closing the tab does.
+        plugin.config.autoEncrypt = false;
+        await plugin.lockAll("unload");
+        assert.equal((await docStatus(doc)).state, "unlocked");
+
+        // "Lock everything" is an explicit lock and ignores the auto-encrypt setting.
+        await plugin.lockAll("manual");
+        assert.equal((await docStatus(doc)).state, "locked");
+    } finally {
+        editors.length = 0;
+    }
 });
 
 test("a damaged secret block is reported instead of crashing or prompting", async () => {

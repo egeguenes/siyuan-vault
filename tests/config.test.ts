@@ -5,7 +5,7 @@ import {createKey, validSealed} from "../src/crypto.ts";
 import type {Config} from "../src/index.ts";
 
 const base: Config = {
-    autoLockMinutes: 10, lockOnHide: false, defaultUnlock: "view", autoEncrypt: true,
+    autoLockMinutes: 10, lockOnHide: false, relockOnStartup: true, defaultUnlock: "view", autoEncrypt: true,
     hideTitles: false, encryptAssets: false, recoveryKeys: true, cascadeRemove: false, notebooks: {},
 };
 
@@ -26,6 +26,8 @@ test("numbers are clamped and booleans are typed", () => {
     assert.equal(out.autoLockMinutes, 1440);
     assert.equal(out.lockOnHide, true);
     assert.equal(out.cascadeRemove, false);
+    assert.equal(sanitizeConfig({relockOnStartup: false}, base).relockOnStartup, false);
+    assert.equal(sanitizeConfig({relockOnStartup: "no"}, base).relockOnStartup, true);
 });
 
 test("broken notebook and master records are dropped, valid ones kept", async () => {

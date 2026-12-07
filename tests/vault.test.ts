@@ -7,7 +7,7 @@ import {
 } from "../src/vault.ts";
 import {
     addBlock, attrsOf, file, getKramdowns, newDoc, putFile, reset, setAssetOwners, setAttrs, setFailAppend,
-    setFailFileRemoval, setFlushHook,
+    setFailFileRemoval, setFailRename, setFlushHook,
 } from "./mock-api.ts";
 
 const password = "a long test password";
@@ -23,8 +23,7 @@ async function noteHeader() {
     return {header, dek};
 }
 
-test("lock and unlock round-trip keeps all text and state consistent", async () => {
-    reset();
+test("lock and unlock round-trip keeps all text and state consistent", async () => {    reset();
     const doc = newDoc();
     addBlock(doc, "first block");
     addBlock(doc, "second block");
@@ -46,6 +45,72 @@ test("lock and unlock round-trip keeps all text and state consistent", async () 
     assert.match(md, /first block/);
     assert.match(md, /second block/);
     assert.equal((await docStatus(doc)).state, "unlocked");
+});
+
+test("a hidden title is restored on unlock, with a retry when the kernel is busy", async () => {
+    reset();
+    const doc = newDoc();
+    addBlock(doc, "secret text");
+    await setAttrs(doc, {title: "Real title"});
+    const {header, dek} = await noteHeader();
+
+    await lockDoc(doc, header, dek, {hideTitle: true});
+    assert.equal(attrsOf(doc).title, "🔒 Locked note", "the real title must be hidden while locked");
+
+    // One flaky rename (kernel busy right after our block writes): the retry must fix it.
+    setFailRename(1);
+    await unlockDoc(doc, async () => dek);
+    assert.equal(attrsOf(doc).title, "Real title", "the real title must come back");
+    assert.equal((await docStatus(doc)).state, "unlocked");
+    const md = Object.values(await getKramdowns((await inspectDoc(doc)).otherIds)).join("\n");
+    assert.match(md, /secret text/);
+});
+
+test("a title that cannot be restored leaves the note locked instead of losing the title", async () => {
+    reset();
+    const doc = newDoc();
+    addBlock(doc, "secret text");
+    await setAttrs(doc, {title: "Real title"});
+    const {header, dek} = await noteHeader();
+    await lockDoc(doc, header, dek, {hideTitle: true});
+    assert.equal(attrsOf(doc).title, "🔒 Locked note");
+
+    // Every rename attempt fails: unlock must abort, roll the appended text back and
+    // leave the ciphertext (with the title inside) untouched.
+    setFailRename(3);
+    await assert.rejects(() => unlockDoc(doc, async () => dek), /title/);
+
+    assert.equal((await docStatus(doc)).state, "locked", "the note must stay locked");
+    assert.equal(attrsOf(doc).title, "🔒 Locked note");
+    const ins = await inspectDoc(doc);
+    assert.ok(ins.blob, "the ciphertext must still be there");
+    assert.equal(ins.otherIds.length, 0, "the decrypted text must have been rolled back");
+
+    // Once the kernel cooperates again the same unlock restores everything.
+    setFailRename(0);
+    await unlockDoc(doc, async () => dek);
+    assert.equal(attrsOf(doc).title, "Real title");
+    assert.equal((await docStatus(doc)).state, "unlocked");
+    const md = Object.values(await getKramdowns((await inspectDoc(doc)).otherIds)).join("\n");
+    assert.equal(md, "secret text", "the text must appear exactly once, not duplicated");
+});
+
+test("a failed title hiding is reported loudly instead of silently leaking it", async () => {
+    reset();
+    const doc = newDoc();
+    addBlock(doc, "secret text");
+    await setAttrs(doc, {title: "Real title"});
+    const {header, dek} = await noteHeader();
+
+    setFailRename(3);
+    await assert.rejects(() => lockDoc(doc, header, dek, {hideTitle: true}), /could not be hidden/);
+
+    // The content is encrypted and marked locked; the real title stays visible.
+    assert.equal((await docStatus(doc)).state, "locked");
+    assert.equal(attrsOf(doc).title, "Real title");
+    const ins = await inspectDoc(doc);
+    assert.ok(ins.blob);
+    assert.equal(ins.otherIds.length, 0);
 });
 
 test("a doc with existing ciphertext keeps its original header", async () => {

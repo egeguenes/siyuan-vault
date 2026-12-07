@@ -6,7 +6,10 @@ export function showMessage(text: string, timeout = 3000, type = "info", id?: st
 }
 export function hideMessage(_id?: string) {}
 export function getActiveEditor() { return null; }
-export function getAllEditor() { return []; }
+/** Editors visible to the plugin; tests can push fake {protyle} entries here. */
+export const editors: Array<{protyle: any}> = [];
+export function getAllEditor() { return editors; }
+export function getAllTabs() { return []; }
 export function confirm(_title: string, _text: string, _cb?: () => void) {}
 export function openTab(_opts: any) {}
 

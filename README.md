@@ -87,6 +87,7 @@ If you forget the password, click **Forgot password?** on the lock screen, enter
 | When I enter a password on the lock screen | **View read-only** (default) or **Unlock to edit** as the main button |
 | Auto-lock after inactivity | Locks everything after *N* idle minutes (default 10, 0 = off) |
 | Lock when SiYuan is minimized or hidden | Locks everything when the window goes away |
+| Re-lock what was left unlocked when SiYuan closed | **On** (default): notes and notebooks still unlocked at shutdown are encrypted again on the next start. **Off**: the unlocked state persists across restarts — such notes open as plain text, without the password |
 | Keep locked notebooks locked | Re-encrypts notes opened one at a time, and new notes, when you close them |
 | Hide titles of locked notes | Locked notes show as "🔒 Locked note"; the real title is encrypted with the content |
 | Encrypt attachments | Images and files used only by a locked note are encrypted too (shared ones are left alone) |
@@ -103,8 +104,9 @@ If you forget the password, click **Forgot password?** on the lock screen, enter
 |---|---|
 | Lock button in the editor's top-right | Protect · Lock · go to the lock screen, depending on the state |
 | Lock screen | View read-only · Unlock to edit · Forgot password? |
-| Banner on unlocked notes | Lock now, plus a live auto-lock countdown |
+| Banner on unlocked notes | Lock now, plus a live auto-lock countdown (hidden while auto-lock is off) |
 | Right-click a note or notebook → **Vault** | Protect · Lock · Unlock · Change password · Remove password |
+| Right-click a note's tab | Lock / unlock the note in that tab |
 | 🔒 **Vault** in the top bar | Lock everything · what's unlocked right now · locked notebooks · settings |
 | <kbd>⌥⌘L</kbd> / <kbd>⇧⌥⌘L</kbd> (macOS) or <kbd>Ctrl+Alt+L</kbd> / <kbd>Ctrl+Shift+Alt+L</kbd> | Lock or unlock the current note / lock everything |
 | `/secret` | Insert an encrypted secret |
@@ -120,7 +122,7 @@ If you forget the password, click **Forgot password?** on the lock screen, enter
 | Notebook password | The notebook's RSA-3072 private key is sealed with the password; each note's content key is wrapped with the public key |
 | Recovery key | 160-bit random code; it unseals a copy of the password |
 | Password storage | **None.** Only salts, encrypted check values and wrapped keys are stored |
-| Note password | Each note also has its own RSA-3072 key pair (private key sealed with the password), so an unlocked note can be locked again **without the password**: by hand, on idle, on lock screen, and automatically on the next start if SiYuan quit or crashed while it was unlocked |
+| Note password | Each note also has its own RSA-3072 key pair (private key sealed with the password), so an unlocked note can be locked again **without the password**: by hand, on idle, on lock screen, and automatically on the next start if SiYuan quit or crashed while it was unlocked (unless *Re-lock what was left unlocked* is turned off) |
 | Keys in memory | **No cached keys.** Every view, unlock or reveal asks for the password, including *Unlock to edit* from the read-only view. Key material exists only for the duration of one operation and is never written to disk or to Vault's config. In read-only view the decrypted text lives only in memory / the DOM until you close it |
 | Lock verification | A note is only marked locked after it has been read back and contains nothing but ciphertext. Edits that arrive while locking are folded into the ciphertext; the editor is read-only and its undo history is cleared once locked |
 | Public-key integrity | Every note/notebook public key carries a SHA-256 fingerprint. Before a passwordless lock wraps a content key, the fingerprint is checked; when a password is available the public key is verified against the private key too |

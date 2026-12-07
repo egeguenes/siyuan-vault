@@ -91,11 +91,22 @@ export function buildSettings(plugin: VaultPlugin): Setting {
         },
     });
 
+    setting.addItem({
+        title: "Re-lock what was left unlocked when SiYuan closed",
+        description: `<b>On (recommended):</b> notes and notebooks that were still unlocked when SiYuan closed are encrypted again the next time it starts — nothing stays as plain text on disk by accident.<br>
+            <b>Off:</b> the unlocked state persists across restarts: a note you unlocked opens unlocked (as plain text, without asking for the password) until you lock it yourself.`,
+        createActionElement: () => {
+            const s = switchEl(plugin.config.relockOnStartup);
+            s.addEventListener("change", () => set("relockOnStartup", s.checked));
+            return s;
+        },
+    });
+
     // ------------------------------------------------------------ notebooks & content
 
     setting.addItem({
         title: "Keep locked notebooks locked",
-        description: "Notes you open one at a time in a locked notebook, and new notes you create in it, are encrypted again automatically when you close them.",
+        description: "Notes you open one at a time in a locked notebook, and new notes you create in it, are encrypted again automatically when you close them. This only affects notes in <b>locked notebooks</b> — for notes with their own password, see \"Re-lock what was left unlocked\" below.",
         createActionElement: () => {
             const s = switchEl(plugin.config.autoEncrypt);
             s.addEventListener("change", () => set("autoEncrypt", s.checked));
