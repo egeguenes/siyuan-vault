@@ -1,8 +1,8 @@
 {
   "name": "siyuan-vault",
   "author": "egunes",
-  "url": "",
-  "version": "3.1.0",
+  "url": "https://github.com/egeguenes/siyuan-vault",
+  "version": "1.0.0",
   "minAppVersion": "3.0.0",
   "backends": ["all"],
   "frontends": ["all"],

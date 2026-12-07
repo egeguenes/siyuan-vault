@@ -1,6 +1,6 @@
 {
   "name": "siyuan-vault",
-  "version": "3.1.0",
+  "version": "1.0.0",
   "description": "Encrypt SiYuan notes and notebooks with a password",
   "author": "egunes",
   "license": "MIT",
