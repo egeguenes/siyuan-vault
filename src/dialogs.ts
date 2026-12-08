@@ -305,6 +305,16 @@ export function showRecoveryKey(key: string, what: string): Promise<void> {
             destroyCallback: () => resolve(),
         });
         const $ = (k: string) => d.element.querySelector(`[data-k="${k}"]`) as HTMLButtonElement;
+        // SiYuan's global Escape handler closes the newest dialog without checking
+        // "disableClose". This one-time key must not be lost by a stray Escape, so
+        // swallow the key before it can reach that handler; only "Done" closes the dialog.
+        d.element.addEventListener("keydown", (e) => {
+            if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+            }
+        }, true);
         // Recovery keys are as sensitive as the password: use the same 30-second
         // clipboard wipe as secret values instead of leaving a copy on the clipboard.
         $("copy").addEventListener("click", () => copySecret(key));

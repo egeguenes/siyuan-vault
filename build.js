@@ -33,6 +33,7 @@ esbuild.buildSync({
 });
 
 fs.copyFileSync(path.join(root, "src/index.css"), path.join(out, "index.css"));
+fs.copyFileSync(path.join(root, "icon.png"), path.join(out, "icon.png"));
 fs.copyFileSync(path.join(root, "README.md"), path.join(out, "README.md"));
 fs.writeFileSync(path.join(out, "plugin.json"), JSON.stringify(plugin, null, 2) + "\n");
 const i18nDir = path.join(root, "i18n");

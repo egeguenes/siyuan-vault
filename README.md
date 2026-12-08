@@ -45,6 +45,36 @@ Choose which button comes first on the lock screen in the settings.
 
 ---
 
+## Screenshots
+
+**A locked note — its text is replaced by AES-256 ciphertext.**
+
+![Locked note](docs/locked-note.png)
+
+**Read-only view — decrypted in memory only, nothing is written to disk.**
+
+![Read-only view](docs/read-only-view.png)
+
+### Secrets inside a note
+
+Type **`/secret`** to store a PIN, password or recovery code inside any note:
+
+![Store a secret](docs/secret-store.png)
+
+Clicking the 🔒 block asks for the secret's password, then shows it masked with show/copy options:
+
+![Reveal a secret](docs/secret-reveal-prompt.png)
+![Revealed secret](docs/secret-revealed.png)
+
+### Master password & recovery keys
+
+Set one master password for all your notes, and keep a one-time recovery key as a safety net:
+
+![Master password setup](docs/master-password-setup.png)
+![Recovery key](docs/recovery-key.png)
+
+---
+
 ## Ways to protect
 
 ### Note password
@@ -177,11 +207,12 @@ Enable **Vault** under *Settings → Marketplace → Downloaded* and reload SiYu
 
 ## Changelog
 
-**3.1**: public-key fingerprints and integrity checks · clamped KDF parameters · domain-separated encryption · transactional password changes with rollback · vulnerable-state fixes (existing ciphertext headers, attachment deletion failures, stale view URLs) · automated tests and CI · platform-aware hotkeys · i18n scaffolding.
+**1.0.0** — first release.
 
-**3.0**: read-only view · `/secret` blocks · master password · recovery keys · notebooks that stay locked, with automatic
-re-encryption of closed and new notes · optional title and attachment encryption · per-note password list in settings ·
-optional removal from sub-notes · password changes without decrypting.
+Real AES-256 encryption for notes and notebooks · lock screen and read-only view (decrypted in memory only) · `/secret` blocks ·
+master password · one-time recovery keys · locked notebooks that re-encrypt closed and new notes automatically ·
+optional title and attachment encryption · per-note password list in the settings · password changes without decrypting ·
+public-key fingerprints, clamped KDF parameters and transactional password changes with rollback ·
+automated tests and CI · i18n scaffolding.
+
 Touch ID was left out: plugins can't reach macOS Touch ID or the Keychain from inside SiYuan without unsupported workarounds.
-
-**2.x**: per-note and per-notebook encryption, lock screen, banner, tree badges, auto-lock.
